@@ -13,9 +13,9 @@ import (
 )
 
 // isNullInput reports whether val is a NULL write. An untyped nil or a nil
-// pointer to time.Time, big.Int, Interval, Bit, or UUID writes NULL regardless
-// of the target column. Unlike isNil, this check is allocation-free and does
-// not treat nil maps or slices as NULL: a nil []any is an empty LIST.
+// pointer to time.Time, big.Int, HugeInt, UHugeInt, Interval, Bit, or UUID writes
+// NULL regardless of the target column. Unlike isNil, this check is allocation-free
+// and does not treat nil maps or slices as NULL: a nil []any is an empty LIST.
 func isNullInput[S any](val S) bool {
 	switch v := any(val).(type) {
 	case nil:
@@ -23,6 +23,10 @@ func isNullInput[S any](val S) bool {
 	case *time.Time:
 		return v == nil
 	case *big.Int:
+		return v == nil
+	case *HugeInt:
+		return v == nil
+	case *UHugeInt:
 		return v == nil
 	case *Interval:
 		return v == nil
@@ -338,6 +342,13 @@ func setJSON[S any](vec *vector, rowIdx mapping.IdxT, val S) error {
 }
 
 func setDecimal[S any](vec *vector, rowIdx mapping.IdxT, val S) error {
+	// Native 128-bit integer inputs need scaling and width validation before
+	// they can be written to DECIMAL columns.
+	switch any(val).(type) {
+	case HugeInt, *HugeInt, UHugeInt, *UHugeInt:
+		return castErrorForValue(val, "DECIMAL")
+	}
+
 	if d, ok := any(val).(Decimal); ok {
 		converted, err := d.forColumn(vec.decimalWidth, vec.decimalScale)
 		if err != nil {
