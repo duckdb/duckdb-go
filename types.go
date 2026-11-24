@@ -848,6 +848,11 @@ func (d Decimal) String() string {
 	return signStr + zeroTrimmed[:len(zeroTrimmed)-scale] + "." + zeroTrimmed[len(zeroTrimmed)-scale:]
 }
 
+// Union selects a UNION member by its Tag.
+// When appending or writing a plain value to a UNION vector, the first member
+// that accepts the value is selected in declaration order. Selection depends on
+// accepted conversions and the value's range, so use Union with an explicit Tag
+// when a particular member is required.
 type Union struct {
 	Value driver.Value `json:"value"`
 	Tag   string       `json:"tag"`
