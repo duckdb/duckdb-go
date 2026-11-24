@@ -2215,6 +2215,27 @@ func TestBindRejectedValues(t *testing.T) {
 	}
 }
 
+func TestBindNilBigInt(t *testing.T) {
+	db := openDbWrapper(t, ``)
+	defer closeDbWrapper(t, db)
+
+	for _, tt := range []struct {
+		name  string
+		query string
+	}{
+		{"HUGEINT", `SELECT ?::HUGEINT`},
+		{"UHUGEINT", `SELECT ?::UHUGEINT`},
+		{"BIGNUM", `SELECT ?::BIGNUM`},
+		{"inferred", `SELECT ?`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var got any
+			require.NoError(t, db.QueryRow(tt.query, (*big.Int)(nil)).Scan(&got))
+			require.Nil(t, got)
+		})
+	}
+}
+
 func TestBindDecimal(t *testing.T) {
 	db := openDbWrapper(t, ``)
 	defer closeDbWrapper(t, db)

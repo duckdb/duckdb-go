@@ -525,6 +525,9 @@ func (s *Stmt) bindValue(val driver.NamedValue, n int) (mapping.State, error) {
 		}
 		return s.bindUhugeint(v, n)
 	case *big.Int:
+		if v == nil {
+			return mapping.BindNull(*s.preparedStmt, mapping.IdxT(n+1)), nil
+		}
 		if t == TYPE_HUGEINT {
 			return s.bindHugeint(v, n)
 		}
