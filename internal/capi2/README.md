@@ -71,15 +71,16 @@ Static tests also run an isolated identical/conflicting-registration control.
 `duckdb_capi2_extension` excludes embedded bootstrap, direct native-module
 imports, static registration, and embedded linking directives.
 It does not register a second DuckDB or use a directly linked version function.
-The prototype uses the upstream v2 entrypoint macro to acquire and copy the table
-before calling Go, even if Go package initialization has already run.
+`CAPI2_EXTENSION_ENTRYPOINT(name)` in `extension.h` defines the loadable entrypoint.
+It serializes loads and expands the upstream v2 entrypoint macro as a private
+bridge, which acquires and copies the table before calling Go, even if Go package
+initialization has already run.
 Go package initialization may set up Go state, but cannot call the host API.
 
-The prototype supports one stable DuckDB host per shared object, with serialized
-loads and an immutable installed table.
-Each load copies a candidate table with the upstream macro, then compares it
-with the installed table rather than overwriting live callback state.
-Distinct host tables are rejected through the candidate host's error accessors.
+The prototype supports one stable DuckDB host per shared object.
+The first load installs its copied table. Later loads compare their candidate
+with it rather than overwriting live callback state, and reject a distinct host
+through that host's own error accessors.
 Registration still runs per database, independently of table installation.
 General extension packaging, static extension builds, distinct hosts, and
 unloading/reloading Go shared objects are outside this experiment.
@@ -91,19 +92,11 @@ Go does not support that runtime composition, even where simple cases happen to
 work ([golang/go#65050](https://github.com/golang/go/issues/65050),
 [golang/go#71099](https://github.com/golang/go/issues/71099)).
 
-The `Extension` bridge borrows the entrypoint context and extension handle only
-for initialization, then invalidates them.
-It neither destroys these handles nor keeps them in scalar callback state.
-The context already has an active transaction.
-Registration uses separate caller-owned error information, copied and destroyed
-after each call.
-Only a failure intended to abort the load populates the host-owned live error
-slot, which is never destroyed by Go.
-Callbacks similarly borrow their inputs and error slot for the call only.
-Panics are contained at every Go callback boundary.
-Native opaque user data owns integer `cgo.Handle` tokens, not Go pointers, so
-these callbacks need no `runtime.Pinner`.
-Builders and temporary types are destroyed on both success and failure.
+The `Extension` bridge and callbacks borrow their handles and the host-owned
+error slot only for the call, never destroying them or keeping them in callback
+state. The entrypoint context already has an active transaction.
+Panics are contained at every Go callback boundary, and native opaque user data
+owns integer `cgo.Handle` tokens rather than Go pointers.
 
 At the 2.0.1 pin the extension loader rejects stable-ABI v2 extensions, despite
 some declarations having stable lifecycle labels.
@@ -120,6 +113,7 @@ an engine in the process, and exercises successful loads, handled and unhandled 
 initialization/callback panics, callbacks after initialization, and repeated and
 concurrent loads through a native C host linked to the same pinned artifacts as
 the enclosing tests.
+The host runs SQL and expected-error steps supplied by the Go test table.
 The static/dynamic test scripts pass their linking mode and flags to this host.
 The test uses Go, Bash, and the configured C compiler, not an installed DuckDB CLI.
 Outer race tests do not instrument the nested c-shared build.

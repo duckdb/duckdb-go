@@ -46,28 +46,27 @@ int main(int argc, char **argv) {
 	void *library = (void *)OPEN(argv[1]);
 	if (!library) return 2;
 	void (*entry)(struct duckdb_v2_extension_input *) = (void (*)(struct duckdb_v2_extension_input *))SYMBOL(library, "capi2demo_init_c_api_v2");
-	int (*ready)(void) = (int (*)(void))SYMBOL(library, "capi2_host_ready");
-	if (!entry || !ready || ready()) return 3;
+	if (!entry) return 3;
 	if (SYMBOL(library, "capi2_bridge_init_c_api_v2") || SYMBOL(library, "capi2_candidate_api") ||
 	    SYMBOL(library, "duckdb_ext_api")) return 5;
 	// Unusable borrowed fields make any access after get_api failure fatal.
 	struct duckdb_v2_extension_input input = {refuse, (void *)(uintptr_t)1, (void *)(uintptr_t)1, (void *)(uintptr_t)1};
 	entry(&input);
 	entry(&input);
-	if (calls != 2 || ready()) return 4;
+	if (calls != 2) return 4;
 	puts("NULL get_api returned without borrowed-slot or host access");
 	// The probe initializer needs no API functions. Install a copied empty
 	// table, then alter its source to simulate a different host. Only that
 	// candidate's error accessors are usable; the installed ones are NULL.
+	// Rejection also proves the first load installed the empty table.
 	duckdb_v2_error_info_handle borrowed = (void *)(uintptr_t)1;
 	input.get_api = provide;
 	input.err = &borrowed;
 	entry(&input);
-	if (!ready()) return 6;
 	table.duckdb_v2_error_info_set_code = set_code;
 	table.duckdb_v2_error_info_set_text = set_text;
 	entry(&input);
-	if (rejected != 2 || borrowed != (void *)(uintptr_t)1 || !ready()) return 7;
+	if (rejected != 2 || borrowed != (void *)(uintptr_t)1) return 7;
 	puts("distinct host rejected through candidate accessors without destroying borrowed error slot");
 	return 0;
 }

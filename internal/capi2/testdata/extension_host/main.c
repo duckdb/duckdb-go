@@ -19,6 +19,7 @@ extern int32_t duckdb_register_static_extensions(void);
 	if (!(expr)) { fprintf(stderr, "host assertion failed at line %d: %s\n", __LINE__, #expr); exit(1); } \
 } while (0)
 #define OK(expr) REQUIRE((expr) == DUCKDB_V2_ERROR_NONE)
+#define MAX_SESSIONS 4
 
 struct session {
 	duckdb_v2_environment_handle env;
@@ -46,8 +47,9 @@ static void close_session(struct session *s) {
 	OK(duckdb_v2_environment_destroy(&s->env));
 }
 
-// Each SQL statement is drained, including the SELECT assertions below, so
-// deferred execution/callback errors are checked before owned cleanup.
+// Each SQL statement is drained, including SELECT assertions, so deferred
+// execution and callback errors are checked before owned cleanup. An empty
+// expected error requires success; otherwise the error must contain it.
 static void run(duckdb_v2_connection_handle conn, const char *sql, const char *expected_error) {
 	duckdb_v2_error_info_handle err = NULL;
 	duckdb_v2_statement_iterator_handle iterator = NULL;
@@ -69,15 +71,15 @@ static void run(duckdb_v2_connection_handle conn, const char *sql, const char *e
 	if (result) OK(duckdb_v2_result_destroy(&result));
 	if (statement) OK(duckdb_v2_sql_statement_destroy(&statement));
 	if (iterator) OK(duckdb_v2_statement_iterator_destroy(&iterator));
-	if (expected_error ? code == DUCKDB_V2_ERROR_NONE || !strstr(message, expected_error) : code != DUCKDB_V2_ERROR_NONE) {
-		fprintf(stderr, "SQL: %s\ncode: %u, error: %s\n", sql, (unsigned)code, message);
+	if (*expected_error ? code == DUCKDB_V2_ERROR_NONE || !strstr(message, expected_error) : code != DUCKDB_V2_ERROR_NONE) {
+		fprintf(stderr, "SQL: %s\nexpected error: %s\ncode: %u, error: %s\n", sql, expected_error, (unsigned)code, message);
 		exit(1);
 	}
 }
 
-struct task {
+struct step {
 	duckdb_v2_connection_handle conn;
-	const char *sql;
+	const char *sql, *expected_error;
 };
 
 #ifdef _WIN32
@@ -85,67 +87,60 @@ static DWORD WINAPI worker(void *arg) {
 #else
 static void *worker(void *arg) {
 #endif
-	struct task *task = arg;
-	run(task->conn, task->sql, NULL);
+	struct step *step = arg;
+	run(step->conn, step->sql, step->expected_error);
 	return 0;
 }
 
-static void concurrent_loads(struct session *first, const char *load) {
-	struct session others[] = {open_session(), open_session()};
-	struct task tasks[] = {
-		{first->conn, "SELECT CASE WHEN sum(capi2_answer()) = 73 * 200000 THEN 1 ELSE error('wrong concurrent answer') END FROM range(200000)"},
-		{others[0].conn, load}, {others[1].conn, load}
-	};
+static void run_parallel(struct step *steps, int count) {
 #ifdef _WIN32
-	HANDLE threads[3];
-	for (int i = 0; i < 3; i++) {
-		threads[i] = CreateThread(NULL, 0, worker, &tasks[i], 0, NULL);
+	HANDLE threads[MAX_SESSIONS];
+	for (int i = 0; i < count; i++) {
+		threads[i] = CreateThread(NULL, 0, worker, &steps[i], 0, NULL);
 		REQUIRE(threads[i] != NULL);
 	}
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < count; i++) {
 		REQUIRE(WaitForSingleObject(threads[i], INFINITE) == WAIT_OBJECT_0);
 		REQUIRE(CloseHandle(threads[i]));
 	}
 #else
-	pthread_t threads[3];
-	for (int i = 0; i < 3; i++) REQUIRE(pthread_create(&threads[i], NULL, worker, &tasks[i]) == 0);
-	for (int i = 0; i < 3; i++) REQUIRE(pthread_join(threads[i], NULL) == 0);
+	pthread_t threads[MAX_SESSIONS];
+	for (int i = 0; i < count; i++) REQUIRE(pthread_create(&threads[i], NULL, worker, &steps[i]) == 0);
+	for (int i = 0; i < count; i++) REQUIRE(pthread_join(threads[i], NULL) == 0);
 #endif
-	for (int i = 0; i < 3; i++) {
-		run(tasks[i].conn, "SELECT CASE WHEN sum(capi2_answer()) = 73 * 4099 THEN 1 ELSE error('wrong answer') END FROM range(4099)", NULL);
-	}
-	close_session(&others[1]);
-	close_session(&others[0]);
 }
 
+// Arguments are SQL and expected-error pairs, run in order on session 0.
+// "--parallel N" runs the next N pairs concurrently, pair i on session i.
+// Sessions are separate in-memory instances, opened on first use.
 int main(int argc, char **argv) {
-	REQUIRE(argc == 3);
 	REQUIRE(strcmp(duckdb_library_version(), "v2.0.1") == 0);
 #ifdef DUCKDB_STATIC_BUILD
 	REQUIRE(duckdb_register_static_extensions() == 0);
 #endif
-	const char *load = argv[1], *mode = argv[2];
-	struct session s = open_session();
-	if (!strcmp(mode, "wrong-version") || !strcmp(mode, "stable-abi")) {
-		run(s.conn, load, "");
-	} else if (!strcmp(mode, "init-panic") || !strcmp(mode, "stateful-error") || !strcmp(mode, "registration-failure")) {
-		const char *expected = !strcmp(mode, "init-panic") ? "prototype init panic" :
-		                       !strcmp(mode, "stateful-error") ? "prototype stateful error" : "";
-		run(s.conn, load, expected);
-		// Failed initialization must leave the host and its borrowed slot usable.
-		run(s.conn, "SELECT 19::BIGINT", NULL);
-	} else {
-		run(s.conn, load, NULL);
-		if (!strcmp(mode, "callback-panic") || !strcmp(mode, "callback-error")) {
-			run(s.conn, "SELECT capi2_answer()", "prototype callback");
-			run(s.conn, "SELECT 31::BIGINT", NULL);
+	struct session sessions[MAX_SESSIONS];
+	int opened = 0;
+	for (int i = 1; i < argc;) {
+		int count = 1;
+		if (!strcmp(argv[i], "--parallel")) {
+			REQUIRE(i + 1 < argc);
+			count = atoi(argv[i + 1]);
+			REQUIRE(count > 0 && count <= MAX_SESSIONS);
+			i += 2;
+		}
+		REQUIRE(i + 2 * count <= argc);
+		struct step steps[MAX_SESSIONS];
+		for (int j = 0; j < count; j++, i += 2) {
+			while (opened <= j) sessions[opened++] = open_session();
+			steps[j] = (struct step){sessions[j].conn, argv[i], argv[i + 1]};
+		}
+		if (count == 1) {
+			run(steps[0].conn, steps[0].sql, steps[0].expected_error);
 		} else {
-			run(s.conn, "SELECT CASE WHEN capi2_answer() = 73 THEN 1 ELSE error('wrong answer') END", NULL);
-			run(s.conn, load, NULL); // Repeated LOAD on one instance is harmless.
-			concurrent_loads(&s, load);
+			run_parallel(steps, count);
 		}
 	}
-	close_session(&s);
+	while (opened > 0) close_session(&sessions[--opened]);
 	puts("PASS: native extension host");
 	return 0;
 }

@@ -43,7 +43,7 @@ func (e *Extension) RegisterScalar(name string, fn func() (int64, error)) error 
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.h == nil || e.context == nil || C.capi2_host_ready() == 0 {
+	if e.h == nil || e.context == nil {
 		return errClosed
 	}
 	if fn == nil {

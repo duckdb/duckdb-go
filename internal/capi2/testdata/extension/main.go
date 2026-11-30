@@ -3,6 +3,12 @@
 // A real Go c-shared consumer of the internal host-table wrappers.
 package main
 
+/*
+#include "../../extension.h"
+
+// The loader finds the entrypoint by the file name, capi2demo.duckdb_extension.
+CAPI2_EXTENSION_ENTRYPOINT(capi2demo)
+*/
 import "C"
 
 import (
