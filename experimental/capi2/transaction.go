@@ -4,9 +4,6 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
-	"strings"
-
-	"github.com/duckdb/duckdb-go/v2/internal/capi2"
 )
 
 type transaction struct {
@@ -30,15 +27,14 @@ func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if _, err := c.ExecContext(ctx, "BEGIN TRANSACTION", nil); err != nil {
-		// BEGIN can fail after opening or aborting a native transaction. Its
-		// interrupter has stopped; clean the connection using an uncanceled call.
+	// BEGIN does not block, and interrupting it could leave a native transaction
+	// open or aborted. Run it to completion, then honor cancellation.
+	if _, err := c.ExecContext(context.WithoutCancel(ctx), "BEGIN TRANSACTION", nil); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		if _, rollbackErr := c.ExecContext(context.WithoutCancel(ctx), "ROLLBACK", nil); rollbackErr != nil {
-			var native *capi2.Error
-			if !errors.As(rollbackErr, &native) || native.Code != capi2.DatabaseTransaction ||
-				!strings.Contains(native.Message, "no transaction is active") {
-				return nil, errors.Join(err, rollbackErr, c.Close(), driver.ErrBadConn)
-			}
+			return nil, errors.Join(err, rollbackErr, c.Close(), driver.ErrBadConn)
 		}
 		return nil, err
 	}
@@ -50,21 +46,31 @@ func (t *transaction) Commit() error   { return t.end(true) }
 func (t *transaction) Rollback() error { return t.end(false) }
 
 func (t *transaction) end(commit bool) error {
-	if t.conn.tx != t {
+	c := t.conn
+	if c.tx != t {
 		return errors.New("capi2: transaction already ended")
 	}
-	if t.conn.active != nil {
-		_ = t.conn.active.finish(commit)
+	// Commit completes unread work and Rollback abandons it. Result failures
+	// are recorded in t.err by conn.release.
+	if r := c.active; r != nil {
+		if commit {
+			_ = r.Close()
+		} else {
+			_ = r.finish(nil)
+		}
 	}
-	if commit && t.ctx.Err() != nil {
-		t.err = errors.Join(t.err, t.ctx.Err())
+	// A result canceled with the transaction has already recorded the cause.
+	if canceled := context.Cause(t.ctx); commit && canceled != nil && !errors.Is(t.err, canceled) {
+		t.err = errors.Join(t.err, canceled)
 	}
 	sql := "ROLLBACK"
 	if commit && t.err == nil {
 		sql = "COMMIT"
 	}
-	t.conn.tx = nil
-	_, err := t.conn.ExecContext(context.Background(), sql, nil)
+	// Detach the transaction first: COMMIT and ROLLBACK must run even after its
+	// context is canceled, and their own failure is returned directly.
+	c.tx = nil
+	_, err := c.ExecContext(context.Background(), sql, nil)
 	if commit {
 		return errors.Join(t.err, err)
 	}

@@ -26,10 +26,9 @@ type Code uint32
 var errClosed = errors.New("capi2: nil or closed handle")
 
 const (
-	ResourceInUse       Code = C.DUCKDB_V2_ERROR_RESOURCE_IN_USE
-	IOGeneral           Code = C.DUCKDB_V2_ERROR_IO_GENERAL
-	MetadataDeferred    Code = C.DUCKDB_V2_ERROR_INPUT_METADATA_DEFERRED
-	DatabaseTransaction Code = C.DUCKDB_V2_ERROR_DATABASE_TRANSACTION
+	ResourceInUse    Code = C.DUCKDB_V2_ERROR_RESOURCE_IN_USE
+	IOGeneral        Code = C.DUCKDB_V2_ERROR_IO_GENERAL
+	MetadataDeferred Code = C.DUCKDB_V2_ERROR_INPUT_METADATA_DEFERRED
 )
 
 // Error copies the native message before releasing the caller-owned error slot.

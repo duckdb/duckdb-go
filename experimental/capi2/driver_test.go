@@ -54,7 +54,7 @@ func TestConnectorOwnershipAndPersistence(t *testing.T) {
 	// both connections. Failed repeated opens must not weaken conflict checks.
 	require.NoError(t, c.Close())
 	_, err = c.Connect(ctx)
-	require.ErrorContains(t, err, "closed Connector")
+	require.ErrorContains(t, err, "closed handle")
 	require.NoError(t, second.QueryRowContext(ctx, "SELECT value + 2 FROM probe").Scan(&value))
 	require.Equal(t, int64(75), value)
 	other, err = capi2.NewConnector(path)
@@ -140,7 +140,7 @@ func TestResultsAndErrors(t *testing.T) {
 }
 
 func TestCancellationAroundCompletion(t *testing.T) {
-	for _, operation := range []string{"BEGIN", "BEGIN_JSON", "INSERT"} {
+	for _, operation := range []string{"BEGIN", "INSERT"} {
 		t.Run(operation, func(t *testing.T) {
 			connector, err := capi2.NewConnector("")
 			require.NoError(t, err)
@@ -156,10 +156,6 @@ func TestCancellationAroundCompletion(t *testing.T) {
 				direct, err = connector.Connect(t.Context())
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, direct.Close()) })
-				if operation == "BEGIN_JSON" {
-					_, err = direct.(driver.ExecerContext).ExecContext(t.Context(), "SET errors_as_json = true", nil)
-					require.NoError(t, err)
-				}
 			}
 			run := func(ctx context.Context, id int) error {
 				if direct != nil {
@@ -308,5 +304,7 @@ func TestTransactionEarlyClose(t *testing.T) {
 	require.NoError(t, err)
 	cancel()
 	require.ErrorIs(t, result.Close(), context.Canceled)
-	require.Error(t, transaction.Commit())
+	err = transaction.Commit()
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 1, strings.Count(err.Error(), context.Canceled.Error()), "report the cancellation once: %v", err)
 }

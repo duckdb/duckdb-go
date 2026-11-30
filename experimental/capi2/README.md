@@ -54,10 +54,9 @@ Cancellation before or during Close interrupts and abandons unread execution.
 Rows.Close/Rows.Err report failures, and failed transaction results make Commit
 fail and roll back.
 Closing a connection with an active result abandons it and invalidates the rows.
-The interrupter is joined before connection reuse or native destruction.
-Interrupts repeat until stopped, since native transaction startup can clear one.
 A completed Exec or drain stays successful even if its context is canceled later.
-A failed BEGIN is rolled back before reuse; failed cleanup discards the connection.
+BEGIN is not interrupted. If its context ends meanwhile, the new transaction is
+rolled back, and a failed rollback discards the connection.
 
 This is not general driver parity or a stable public API.
 The existing platform/linking jobs include the experiment, but configured CI

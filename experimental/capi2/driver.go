@@ -11,9 +11,14 @@ import (
 	"time"
 
 	"github.com/duckdb/duckdb-go/v2/internal/capi2"
+	"github.com/duckdb/duckdb-go/v2/internal/interrupt"
 )
 
 var defaultEnvironment = sync.OnceValues(capi2.NewEnvironment)
+
+// Reassert interrupts quickly: one lost while a statement starts would
+// otherwise delay cancellation by a full interval.
+const interruptInterval = time.Millisecond
 
 // Error carries a C API v2 error code and a copied native message.
 type Error = capi2.Error
@@ -24,7 +29,6 @@ type Error = capi2.Error
 type Connector struct {
 	mu       sync.Mutex
 	instance *capi2.Instance
-	closed   bool
 }
 
 // NewConnector opens a file, or a private in-memory database for ""/":memory:".
@@ -57,9 +61,6 @@ func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed {
-		return nil, errors.New("capi2: closed Connector")
-	}
 	native, err := c.instance.Connect()
 	if err != nil {
 		return nil, err
@@ -73,7 +74,6 @@ func (c *Connector) Close() error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.closed = true
 	return c.instance.Close()
 }
 
@@ -101,8 +101,7 @@ func (c *conn) Close() error {
 	}
 	var err error
 	if c.active != nil {
-		c.active.err = errors.New("capi2: connection closed before result completed")
-		err = c.active.finish(false)
+		err = c.active.finish(errors.New("capi2: connection closed before result completed"))
 	}
 	err = errors.Join(err, c.native.Close())
 	c.native = nil
@@ -122,52 +121,19 @@ func (c *conn) query(ctx context.Context, sql string, args []driver.NamedValue) 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// Keep transaction cancellation attached until the streaming result ends.
 	if c.tx != nil && c.tx.ctx.Err() != nil {
 		return nil, c.tx.ctx.Err()
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	stopTx := func() bool { return true }
-	if c.tx != nil {
-		stopTx = context.AfterFunc(c.tx.ctx, cancel) //nolint:contextcheck // The transaction independently cancels this query.
-		if c.tx.ctx.Err() != nil {
-			cancel()
-		}
-	}
-	interrupted := make(chan struct{})
-	done := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		defer close(interrupted)
-		// Starting an autocommit transaction can clear an earlier interrupt.
-		// Reassert until stopped, including while a streaming result is fetched.
-		ticker := time.NewTicker(time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			default:
-				_ = c.native.Interrupt()
-			}
-			select {
-			case <-done:
-				return
-			case <-ticker.C:
-			}
-		}
-	})
+	ctx, unlinkTx := c.withTx(ctx)
+	stopInterrupt := interrupt.Start(ctx, interruptInterval, func() { _ = c.native.Interrupt() })
 	r := &rows{conn: c, ctx: ctx, stop: func() {
-		close(done)
-		if !stop() {
-			<-interrupted
-		}
-		stopTx()
-		cancel()
+		stopInterrupt()
+		unlinkTx()
 	}}
 	var err error
 	r.result, err = c.native.Query(sql)
 	if err != nil {
-		err = errors.Join(r.canceled(), err, r.result.Close())
+		err = errors.Join(context.Cause(ctx), err)
 		r.stop()
 		return nil, err
 	}
@@ -175,14 +141,38 @@ func (c *conn) query(ctx context.Context, sql string, args []driver.NamedValue) 
 	return r, nil
 }
 
+// withTx returns ctx, also canceled with the cause of the transaction's context,
+// and the function that ends the link. A streaming result keeps the link until
+// it ends, so canceling the transaction interrupts it.
+func (c *conn) withTx(ctx context.Context) (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	unlink := func() bool { return true }
+	if c.tx != nil {
+		txCtx := c.tx.ctx
+		unlink = context.AfterFunc(txCtx, func() { cancel(context.Cause(txCtx)) })
+	}
+	return ctx, func() {
+		unlink()
+		cancel(nil)
+	}
+}
+
+// release frees the connection after its result ends. A failed result makes
+// the enclosing transaction roll back instead of commit.
+func (c *conn) release(err error) {
+	c.active = nil
+	if c.tx != nil && err != nil {
+		c.tx.err = errors.Join(c.tx.err, err)
+	}
+}
+
 func (c *conn) ExecContext(ctx context.Context, sql string, args []driver.NamedValue) (driver.Result, error) {
 	r, err := c.query(ctx, sql, args)
 	if err != nil {
 		return nil, err
 	}
-	changed, err := r.result.Drain()
-	r.err, r.complete = err, err == nil
-	if err = r.finish(false); err != nil {
+	changed, err := r.drain()
+	if err = r.finish(err); err != nil {
 		return nil, err
 	}
 	return driver.RowsAffected(changed), nil
@@ -203,8 +193,7 @@ func (c *conn) QueryContext(ctx context.Context, sql string, args []driver.Named
 		}
 	}
 	if err != nil {
-		r.err = err
-		return nil, r.finish(false)
+		return nil, r.finish(err)
 	}
 	return r, nil
 }

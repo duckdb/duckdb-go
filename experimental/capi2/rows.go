@@ -1,6 +1,7 @@
 package capi2
 
 import (
+	"cmp"
 	"context"
 	"database/sql/driver"
 	"errors"
@@ -24,41 +25,22 @@ type rows struct {
 
 func (r *rows) Columns() []string { return r.columns }
 
-func (r *rows) canceled() error {
-	if err := r.ctx.Err(); err != nil {
-		return err
-	}
-	if r.conn.tx != nil {
-		return r.conn.tx.ctx.Err()
-	}
-	return nil
-}
-
 func (r *rows) Next(dest []driver.Value) error {
 	if r.result == nil || r.complete {
-		if err := r.finish(false); err != nil {
-			return err
-		}
-		return io.EOF
+		return cmp.Or(r.finish(nil), io.EOF)
 	}
-	if err := r.canceled(); err != nil {
-		r.err = err
-		return r.finish(false)
+	if err := context.Cause(r.ctx); err != nil {
+		return r.finish(err)
 	}
 	for r.chunk == nil || r.offset == r.size {
-		r.err = r.fetch()
-		if r.err != nil || r.complete {
-			if closeErr := r.finish(false); closeErr != nil {
-				return closeErr
-			}
-			return io.EOF
+		if err := r.fetch(); err != nil || r.complete {
+			return cmp.Or(r.finish(err), io.EOF)
 		}
 	}
 	for column := range dest {
 		value, err := r.chunk.Value(uint64(column), r.offset)
 		if err != nil {
-			r.err = err
-			return r.finish(false)
+			return r.finish(err)
 		}
 		dest[column] = value
 	}
@@ -85,34 +67,40 @@ func (r *rows) fetch() error {
 	return err
 }
 
-// Close finishes unread work, unless canceled. Native Result.Close alone aborts it.
-func (r *rows) Close() error { return r.finish(true) }
+// drain completes the statement, so its side effects and errors are not lost.
+func (r *rows) drain() (uint64, error) {
+	changed, err := r.result.Drain()
+	r.complete = err == nil
+	return changed, err
+}
 
-func (r *rows) finish(drain bool) error {
+// Close completes unread work unless canceled. Native Result.Close alone aborts it.
+func (r *rows) Close() error {
+	var err error
+	if r.result != nil && !r.complete {
+		if err = context.Cause(r.ctx); err == nil {
+			_, err = r.drain()
+		}
+	}
+	return r.finish(err)
+}
+
+// finish releases the query and returns its final error: cause, if any, joined
+// with a cancellation that explains failed or abandoned work. A completed stream
+// or drain is authoritative, so cancellation never fails a completed write.
+func (r *rows) finish(cause error) error {
 	if r.result == nil {
 		return r.err
 	}
-	if r.err == nil && drain && !r.complete {
-		if r.err = r.canceled(); r.err == nil {
-			_, r.err = r.result.Drain()
-			r.complete = r.err == nil
-		}
-	}
-	// A successful drain or end-of-stream is authoritative. Only failed or
-	// abandoned work becomes a cancellation error, never a completed write.
-	if !r.complete || r.err != nil {
-		if err := r.canceled(); err != nil && !errors.Is(r.err, err) {
-			r.err = errors.Join(err, r.err)
+	if !r.complete || cause != nil {
+		if canceled := context.Cause(r.ctx); canceled != nil && !errors.Is(cause, canceled) {
+			cause = errors.Join(canceled, cause)
 		}
 	}
 	// Join the interrupter before releasing its connection or allowing reuse.
 	r.stop()
-	r.err = errors.Join(r.err, r.chunk.Close(), r.result.Close())
-	r.chunk = nil
-	r.result = nil
-	r.conn.active = nil
-	if r.conn.tx != nil {
-		r.conn.tx.err = errors.Join(r.conn.tx.err, r.err)
-	}
+	r.err = errors.Join(cause, r.chunk.Close(), r.result.Close())
+	r.chunk, r.result = nil, nil
+	r.conn.release(r.err)
 	return r.err
 }
