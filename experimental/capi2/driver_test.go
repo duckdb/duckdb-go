@@ -50,8 +50,8 @@ func TestConnectorOwnershipAndPersistence(t *testing.T) {
 	other, err := capi2.NewConnector(path)
 	require.Error(t, err)
 	require.Nil(t, other)
-	// Connector.Close rejects new connections but retains its instance for both
-	// existing connections. Failed repeated opens must not weaken conflict checks.
+	// Connector.Close releases its handle, but DuckDB keeps the instance alive for
+	// both connections. Failed repeated opens must not weaken conflict checks.
 	require.NoError(t, c.Close())
 	_, err = c.Connect(ctx)
 	require.ErrorContains(t, err, "closed Connector")

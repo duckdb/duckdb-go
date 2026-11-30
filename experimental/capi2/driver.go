@@ -25,7 +25,6 @@ type Connector struct {
 	mu       sync.Mutex
 	instance *capi2.Instance
 	closed   bool
-	refs     int
 }
 
 // NewConnector opens a file, or a private in-memory database for ""/":memory:".
@@ -65,8 +64,7 @@ func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	c.refs++
-	return &conn{native: native, owner: c}, nil
+	return &conn{native: native}, nil
 }
 
 func (c *Connector) Close() error {
@@ -76,10 +74,7 @@ func (c *Connector) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.closed = true
-	if c.refs == 0 {
-		return c.instance.Close()
-	}
-	return nil
+	return c.instance.Close()
 }
 
 func (*Connector) Driver() driver.Driver { return connectorDriver{} }
@@ -92,7 +87,6 @@ func (connectorDriver) Open(string) (driver.Conn, error) {
 
 type conn struct {
 	native *capi2.Connection
-	owner  *Connector
 	active *rows
 	tx     *transaction
 }
@@ -112,12 +106,6 @@ func (c *conn) Close() error {
 	}
 	err = errors.Join(err, c.native.Close())
 	c.native = nil
-	c.owner.mu.Lock()
-	defer c.owner.mu.Unlock()
-	c.owner.refs--
-	if c.owner.closed && c.owner.refs == 0 {
-		err = errors.Join(err, c.owner.instance.Close())
-	}
 	return err
 }
 

@@ -32,8 +32,8 @@ Per-cell result conversion is a correctness bridge, not a performance claim.
 Every Connector owns an instance shared by its pooled connections.
 Connectors use one process-lifetime default v2 environment for file conflict
 detection, but that environment does not cache instances.
-Closing a Connector prevents new connections and retains its instance until its
-last existing connection closes.
+Closing a Connector prevents new connections and releases its instance handle.
+DuckDB keeps the instance alive until its last existing connection closes.
 Pass the Connector to `sql.OpenDB`, which closes it with the DB, or close it yourself.
 
 Independent Connectors opening the same live file return a native attachment
