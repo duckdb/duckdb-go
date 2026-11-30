@@ -140,17 +140,32 @@ func TestResultsAndErrors(t *testing.T) {
 }
 
 func TestCancellationAroundCompletion(t *testing.T) {
-	for _, operation := range []string{"BEGIN", "INSERT"} {
+	for _, operation := range []string{"BEGIN", "BEGIN_JSON", "INSERT"} {
 		t.Run(operation, func(t *testing.T) {
-			db := openDB(t, "")
-			db.SetMaxOpenConns(1)
-			_, err := db.Exec("CREATE TABLE cancellation_probe(id BIGINT)")
+			connector, err := capi2.NewConnector("")
 			require.NoError(t, err)
+			db := sql.OpenDB(connector)
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+			db.SetMaxOpenConns(1)
+			_, err = db.Exec("CREATE TABLE cancellation_probe(id BIGINT)")
+			require.NoError(t, err)
+			var direct driver.Conn
+			if operation != "INSERT" {
+				// Keep one native connection: database/sql could discard it and
+				// silently hide unnecessary ErrBadConn errors by reconnecting.
+				direct, err = connector.Connect(t.Context())
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, direct.Close()) })
+				if operation == "BEGIN_JSON" {
+					_, err = direct.(driver.ExecerContext).ExecContext(t.Context(), "SET errors_as_json = true", nil)
+					require.NoError(t, err)
+				}
+			}
 			run := func(ctx context.Context, id int) error {
-				if operation == "BEGIN" {
-					tx, err := db.BeginTx(ctx, nil)
+				if direct != nil {
+					tx, err := direct.(driver.ConnBeginTx).BeginTx(ctx, driver.TxOptions{})
 					if err == nil {
-						_ = tx.Rollback() // database/sql may already have rolled back on cancellation.
+						require.NoError(t, tx.Rollback())
 					}
 					return err
 				}
@@ -172,13 +187,14 @@ func TestCancellationAroundCompletion(t *testing.T) {
 				cancel()
 				if err != nil {
 					require.ErrorIs(t, err, context.Canceled)
+					require.NotErrorIs(t, err, driver.ErrBadConn, "failed BEGIN must preserve a healthy connection")
 				}
-				if operation == "BEGIN" {
+				if direct != nil {
 					// A failed BEGIN must leave neither an open nor an aborted
-					// transaction for the next user of the pooled connection.
-					_, err = db.Exec("INSERT INTO cancellation_probe VALUES (73)")
+					// transaction, and must keep this same connection usable.
+					_, err = direct.(driver.ExecerContext).ExecContext(t.Context(), "INSERT INTO cancellation_probe VALUES (73)", nil)
 					require.NoError(t, err)
-					_, err = db.Exec("COMMIT")
+					_, err = direct.(driver.ExecerContext).ExecContext(t.Context(), "COMMIT", nil)
 					require.ErrorContains(t, err, "no transaction is active")
 				} else if err != nil {
 					var count int64
@@ -226,6 +242,26 @@ func TestEarlyCloseAndCancellation(t *testing.T) {
 	defer cancel()
 	_, err = db.ExecContext(ctx, "SELECT sum(i::HUGEINT * j::HUGEINT) FROM range(1000000) t(i), range(1000000) u(j)")
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+	// Native autocommit startup can clear an interrupt issued before execution.
+	// Use a bounded query as the uncanceled control and vary early cancellation
+	// across the startup window, without leaving a lost interrupt running forever.
+	const bounded = "SELECT sum(i::HUGEINT * j::HUGEINT) FROM range(5000) t(i), range(5000) u(j)"
+	start := time.Now()
+	_, err = db.Exec(bounded)
+	require.NoError(t, err)
+	uncanceled := time.Since(start)
+	for attempt := range 120 {
+		ctx, cancel := context.WithCancel(t.Context())
+		timer := time.AfterFunc(time.Duration(attempt*37%400)*time.Microsecond, cancel)
+		start := time.Now()
+		_, err = db.ExecContext(ctx, bounded)
+		elapsed := time.Since(start)
+		timer.Stop()
+		cancel()
+		require.ErrorIs(t, err, context.Canceled)
+		require.Less(t, elapsed, uncanceled/2,
+			"early cancellation %d must stop execution, not run the full %s query", attempt, uncanceled)
+	}
 	require.NoError(t, db.QueryRow("SELECT 19::BIGINT").Scan(&value))
 	require.Equal(t, int64(19), value)
 }

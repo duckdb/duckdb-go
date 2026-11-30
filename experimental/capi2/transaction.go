@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
+	"strings"
 
 	"github.com/duckdb/duckdb-go/v2/internal/capi2"
 )
@@ -35,7 +36,7 @@ func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 		if _, rollbackErr := c.ExecContext(context.WithoutCancel(ctx), "ROLLBACK", nil); rollbackErr != nil {
 			var native *capi2.Error
 			if !errors.As(rollbackErr, &native) || native.Code != capi2.DatabaseTransaction ||
-				native.Message != "TransactionContext Error: cannot rollback - no transaction is active" {
+				!strings.Contains(native.Message, "no transaction is active") {
 				return nil, errors.Join(err, rollbackErr, c.Close(), driver.ErrBadConn)
 			}
 		}
