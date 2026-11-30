@@ -43,7 +43,7 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	instance, err := env.NewInstance(nil)
+	instance, err := env.NewInstance()
 	if err == nil || !strings.Contains(err.Error(), "two different describe functions") {
 		panic(fmt.Sprintf("expected conflicting registration error, got %v", err))
 	}

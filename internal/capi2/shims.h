@@ -14,14 +14,20 @@ DUCKDB_EXTENSION_EXTERN
 #include "include/duckdb_v2.h"
 #endif
 
+#define CAPI2_STR(literal) {literal, sizeof(literal) - 1}
+
 static inline DUCKDB_V2_ERROR capi2_environment_create(duckdb_v2_environment_handle *out, duckdb_v2_error_info_handle *err) {
 	return duckdb_v2_environment_create(out, err);
 }
 static inline DUCKDB_V2_ERROR capi2_environment_destroy(duckdb_v2_environment_handle *env) {
 	return duckdb_v2_environment_destroy(env);
 }
-static inline DUCKDB_V2_ERROR capi2_instance_create(duckdb_v2_environment_handle env, const duckdb_v2_str *names, const duckdb_v2_str *values, idx_t count, duckdb_v2_instance_handle *out, duckdb_v2_error_info_handle *err) {
-	return duckdb_v2_instance_create_with_options(env, names, values, count, out, err);
+static inline DUCKDB_V2_ERROR capi2_instance_create(duckdb_v2_environment_handle env, duckdb_v2_instance_handle *out, duckdb_v2_error_info_handle *err) {
+	// Disable network-assisted loading before the instance starts. The bootstrap
+	// must supply the statically linked extensions itself.
+	const duckdb_v2_str names[] = {CAPI2_STR("autoload_known_extensions"), CAPI2_STR("autoinstall_known_extensions")};
+	const duckdb_v2_str values[] = {CAPI2_STR("false"), CAPI2_STR("false")};
+	return duckdb_v2_instance_create_with_options(env, names, values, 2, out, err);
 }
 static inline DUCKDB_V2_ERROR capi2_instance_attach(duckdb_v2_instance_handle instance, const char *path, idx_t size, duckdb_v2_error_info_handle *err) {
 	const duckdb_v2_str view = {path, size};

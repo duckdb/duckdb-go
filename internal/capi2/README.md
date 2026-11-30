@@ -34,20 +34,14 @@ especially with eager symbol binding.
 
 ## Ownership and coexistence
 
-Embedded handles are owned and must not be copied.
-Close chunks, results, statements/iterators, connections, instances, and
-environments explicitly; borrowed vectors never escape their chunks.
-Nil, zero, and closed handles reject operations in Go, before native access.
-Closing a nil or already closed handle is a no-op.
+Nil, zero, and closed handles reject operations in Go, before native access,
+and closing them is a no-op.
 Constructors gate native readiness, not a process-global check on every method.
 These checks do not make copied handles safe or permit concurrent Close.
-Serialize owned-handle operations, except Interrupt while execution is active.
-Join interrupters before closing or reusing a connection.
-Every native status is checked and caller-owned error information is copied and
-destroyed. Each call uses a fresh error slot, since successful calls do not clear it.
-`Result.Close` aborts unfinished work. `Drain` completes side effects and reports
-deferred errors; fetching to end-of-stream completes row-producing queries.
-Per-cell reads are a correctness bridge, not the intended vectorized hot path.
+Serialize owned-handle operations, except Interrupt while execution is active,
+and join interrupters before closing or reusing a connection.
+Every native status is checked. Caller-owned error information is copied,
+destroyed, and cleared from its slot, since successful calls leave a slot untouched.
 
 V1 and v2 may coexist on separate files or separate in-memory databases.
 Concurrent mixed-API access to one live file is unsupported.

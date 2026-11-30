@@ -28,7 +28,7 @@ func newEnvironment(t *testing.T) *capi2.Environment {
 
 func newInstance(t *testing.T, env *capi2.Environment, path string) *capi2.Instance {
 	t.Helper()
-	instance, err := env.NewInstance(nil)
+	instance, err := env.NewInstance()
 	require.NoError(t, err)
 	closeOnCleanup(t, instance)
 	require.NoError(t, instance.Attach(path))
@@ -80,14 +80,15 @@ func readInt64(t *testing.T, conn *capi2.Connection, sql string) int64 {
 	size, err := chunk.Size()
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), size)
-	value, err := chunk.Int64(0, 0)
+	value, err := chunk.Value(0, 0)
 	require.NoError(t, err)
 	require.NoError(t, chunk.Close())
 	end, err := result.Fetch()
 	require.NoError(t, err)
 	require.Nil(t, end)
 	require.NoError(t, result.Close())
-	return value
+	require.IsType(t, int64(0), value)
+	return value.(int64)
 }
 
 func requireUnreadyHandles(t *testing.T, want string) {
@@ -97,7 +98,7 @@ func requireUnreadyHandles(t *testing.T, want string) {
 		require.EqualError(t, err, want)
 		require.Zero(t, got)
 	}
-	unready((&capi2.Environment{}).NewInstance(nil))
+	unready((&capi2.Environment{}).NewInstance())
 	unready((&capi2.Instance{}).Connect())
 	unready((&capi2.Connection{}).Parse("SELECT 73"))
 	unready((&capi2.Statements{}).Next())
@@ -105,8 +106,8 @@ func requireUnreadyHandles(t *testing.T, want string) {
 	unready((&capi2.Result{}).Fetch())
 	unready((&capi2.Result{}).Drain())
 	unready((&capi2.Chunk{}).Size())
-	unready((&capi2.Chunk{}).Int64(0, 0))
-	unready((*capi2.Environment)(nil).NewInstance(nil))
+	unready((&capi2.Chunk{}).Value(0, 0))
+	unready((*capi2.Environment)(nil).NewInstance())
 	unready((*capi2.Instance)(nil).Connect())
 	unready((*capi2.Connection)(nil).Parse("SELECT 73"))
 	unready((*capi2.Statements)(nil).Next())
@@ -115,7 +116,6 @@ func requireUnreadyHandles(t *testing.T, want string) {
 	unready((*capi2.Result)(nil).Drain())
 	unready((*capi2.Result)(nil).Columns())
 	unready((*capi2.Chunk)(nil).Size())
-	unready((*capi2.Chunk)(nil).Int64(0, 0))
 	unready((*capi2.Chunk)(nil).Value(0, 0))
 	require.EqualError(t, (*capi2.Connection)(nil).Interrupt(), want)
 	require.EqualError(t, (&capi2.Instance{}).Attach(":memory:"), want)
@@ -194,7 +194,7 @@ func TestPersistenceAndConnectionRelease(t *testing.T) {
 	// Negative control: destroying an instance handle does not release a retained
 	// connection. Environment destruction alone would not detect this leak.
 	require.NoError(t, instance.Close())
-	other, err := env.NewInstance(nil)
+	other, err := env.NewInstance()
 	require.NoError(t, err)
 	closeOnCleanup(t, other)
 	err = other.Attach(path)
@@ -222,9 +222,13 @@ func TestExecutionErrorsAndChunkBoundaries(t *testing.T) {
 	require.NotNil(t, statement)
 	closeOnCleanup(t, statement)
 	require.NoError(t, iterator.Close())
+	// Failed constructors must return no handle, preserving native error details.
 	result, err := conn.Execute(statement)
-	require.ErrorContains(t, err, "missing_column")
 	require.Nil(t, result)
+	var native *capi2.Error
+	require.ErrorAs(t, err, &native)
+	require.NotZero(t, native.Code)
+	require.Contains(t, native.Message, "missing_column")
 	iterator, err = conn.Parse("SELECT FROM")
 	if err == nil {
 		// The pinned parser defers syntax errors to iteration. The API permits
@@ -253,7 +257,7 @@ func TestExecutionErrorsAndChunkBoundaries(t *testing.T) {
 		size, sizeErr := chunk.Size()
 		require.NoError(t, sizeErr)
 		for offset := range size {
-			value, valueErr := chunk.Int64(0, offset)
+			value, valueErr := chunk.Value(0, offset)
 			require.NoError(t, valueErr)
 			require.Equal(t, int64(row)*3-7, value)
 			row++
@@ -291,14 +295,6 @@ func TestClosedHandles(t *testing.T) {
 	require.ErrorContains(t, err, "closed handle")
 	_, err = instance.Connect()
 	require.ErrorContains(t, err, "closed handle")
-	_, err = env.NewInstance(nil)
+	_, err = env.NewInstance()
 	require.ErrorContains(t, err, "closed handle")
-	// Failed constructors must return no handle, preserving native error details.
-	env = newEnvironment(t)
-	failed, err := env.NewInstance(map[string]string{"not_a_setting": "true"})
-	require.Nil(t, failed)
-	var native *capi2.Error
-	require.ErrorAs(t, err, &native)
-	require.NotZero(t, native.Code)
-	require.NotEmpty(t, native.Message)
 }

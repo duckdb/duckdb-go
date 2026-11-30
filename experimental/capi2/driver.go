@@ -35,7 +35,7 @@ func NewConnector(path string) (*Connector, error) {
 	if err != nil {
 		return nil, err
 	}
-	instance, err := env.NewInstance(nil)
+	instance, err := env.NewInstance()
 	if err != nil {
 		return nil, err
 	}

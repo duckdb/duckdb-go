@@ -15,7 +15,6 @@ import (
 	"os"
 	"runtime/cgo"
 	"sync"
-	"unicode/utf8"
 	"unsafe"
 )
 
@@ -47,15 +46,18 @@ func (e *Extension) RegisterScalar(name string, fn func() (int64, error)) error 
 	if e.h == nil || e.context == nil || C.capi2_host_ready() == 0 {
 		return errClosed
 	}
-	if !utf8.ValidString(name) || fn == nil {
-		return errors.New("capi2: invalid scalar name or callback")
+	if fn == nil {
+		return errors.New("capi2: nil scalar callback")
 	}
-	text := C.CString(name)
+	text, err := cString(name, "scalar name")
+	if err != nil {
+		return err
+	}
 	defer C.free(unsafe.Pointer(text))
 	token := cgo.NewHandle(fn)
 	var info C.duckdb_v2_error_info_handle
 	code := C.capi2_register_scalar(e.h, e.context, text, C.idx_t(len(name)), C.uintptr_t(token), &info)
-	return check(code, info, "registering scalar")
+	return check(code, &info, "registering scalar")
 }
 
 // report populates, but never destroys, the host-owned live error slot.
@@ -103,7 +105,7 @@ func goDuckDBCAPI2Scalar(info C.duckdb_v2_scalar_function_exec_info_handle, _ C.
 	var count C.idx_t
 	var owned C.duckdb_v2_error_info_handle
 	code := C.capi2_scalar_output(info, &token, &data, &count, &owned)
-	if err := check(code, owned, "reading callback output"); err != nil {
+	if err := check(code, &owned, "reading callback output"); err != nil {
 		report(slot, err)
 		return
 	}

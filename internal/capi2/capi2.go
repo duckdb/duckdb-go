@@ -14,7 +14,6 @@ import "C"
 import (
 	"errors"
 	"fmt"
-	"maps"
 	"strings"
 	"unicode/utf8"
 	"unsafe"
@@ -41,13 +40,15 @@ type Error struct {
 
 func (e *Error) Error() string { return fmt.Sprintf("capi2: %s (%d)", e.Message, e.Code) }
 
-func check(code C.DUCKDB_V2_ERROR, info C.duckdb_v2_error_info_handle, operation string) error {
+// check converts a native status. It copies and destroys any caller-owned
+// error info, leaving the slot empty for the next call.
+func check(code C.DUCKDB_V2_ERROR, info *C.duckdb_v2_error_info_handle, operation string) error {
 	var err error
 	if code != C.DUCKDB_V2_ERROR_NONE {
 		native := &Error{Code: Code(code), Message: operation}
-		if info != nil {
+		if info != nil && *info != nil {
 			var text C.duckdb_v2_str
-			if status := C.capi2_error_text(info, &text); status != C.DUCKDB_V2_ERROR_NONE {
+			if status := C.capi2_error_text(*info, &text); status != C.DUCKDB_V2_ERROR_NONE {
 				err = &Error{Code: Code(status), Message: "reading error text"}
 			} else {
 				native.Message = C.GoStringN(text.ptr, C.int(text.len))
@@ -55,12 +56,20 @@ func check(code C.DUCKDB_V2_ERROR, info C.duckdb_v2_error_info_handle, operation
 		}
 		err = errors.Join(native, err)
 	}
-	if info != nil {
-		if status := C.capi2_error_destroy(&info); status != C.DUCKDB_V2_ERROR_NONE {
+	if info != nil && *info != nil {
+		if status := C.capi2_error_destroy(info); status != C.DUCKDB_V2_ERROR_NONE {
 			err = errors.Join(err, &Error{Code: Code(status), Message: "destroying error info"})
 		}
 	}
 	return err
+}
+
+// cString copies text for C. Free the result with C.free.
+func cString(s, what string) (*C.char, error) {
+	if !utf8.ValidString(s) || strings.IndexByte(s, 0) >= 0 {
+		return nil, fmt.Errorf("capi2: %s must be valid UTF-8 without NUL", what)
+	}
+	return C.CString(s), nil
 }
 
 type (
@@ -86,7 +95,7 @@ func NewEnvironment() (*Environment, error) {
 	env := &Environment{}
 	var info C.duckdb_v2_error_info_handle
 	code := C.capi2_environment_create(&env.h, &info)
-	if err := check(code, info, "creating environment"); err != nil {
+	if err := check(code, &info, "creating environment"); err != nil {
 		return nil, err
 	}
 	return env, nil
@@ -99,30 +108,16 @@ func (e *Environment) Close() error {
 	return check(C.capi2_environment_destroy(&e.h), nil, "destroying environment")
 }
 
-// NewInstance starts with autoload and autoinstall disabled unless overridden.
+// NewInstance starts with extension autoload and autoinstall disabled.
 // Embedded bootstrap supplies statically linked extensions, not a local cache.
-func (e *Environment) NewInstance(options map[string]string) (*Instance, error) {
+func (e *Environment) NewInstance() (*Instance, error) {
 	if e == nil || e.h == nil {
 		return nil, errClosed
 	}
-	settings := map[string]string{"autoload_known_extensions": "false", "autoinstall_known_extensions": "false"}
-	maps.Copy(settings, options)
-	names := make([]C.duckdb_v2_str, 0, len(settings))
-	values := make([]C.duckdb_v2_str, 0, len(settings))
-	for name, value := range settings {
-		if !utf8.ValidString(name) || !utf8.ValidString(value) {
-			return nil, errors.New("capi2: invalid UTF-8 configuration")
-		}
-		key, data := C.CString(name), C.CString(value)
-		defer C.free(unsafe.Pointer(key))
-		defer C.free(unsafe.Pointer(data))
-		names = append(names, C.duckdb_v2_str{ptr: key, len: C.idx_t(len(name))})
-		values = append(values, C.duckdb_v2_str{ptr: data, len: C.idx_t(len(value))})
-	}
 	instance := &Instance{}
 	var info C.duckdb_v2_error_info_handle
-	code := C.capi2_instance_create(e.h, &names[0], &values[0], C.idx_t(len(names)), &instance.h, &info)
-	if err := check(code, info, "creating instance"); err != nil {
+	code := C.capi2_instance_create(e.h, &instance.h, &info)
+	if err := check(code, &info, "creating instance"); err != nil {
 		return nil, err
 	}
 	return instance, nil
@@ -133,14 +128,14 @@ func (i *Instance) Attach(path string) error {
 	if i == nil || i.h == nil {
 		return errClosed
 	}
-	if !utf8.ValidString(path) || strings.IndexByte(path, 0) >= 0 {
-		return errors.New("capi2: invalid database path")
+	data, err := cString(path, "database path")
+	if err != nil {
+		return err
 	}
-	data := C.CString(path)
 	defer C.free(unsafe.Pointer(data))
 	var info C.duckdb_v2_error_info_handle
 	code := C.capi2_instance_attach(i.h, data, C.idx_t(len(path)), &info)
-	return check(code, info, "attaching database")
+	return check(code, &info, "attaching database")
 }
 
 func (i *Instance) Close() error {
@@ -157,7 +152,7 @@ func (i *Instance) Connect() (*Connection, error) {
 	conn := &Connection{}
 	var info C.duckdb_v2_error_info_handle
 	code := C.capi2_connection_create(i.h, &conn.h, &info)
-	if err := check(code, info, "creating connection"); err != nil {
+	if err := check(code, &info, "creating connection"); err != nil {
 		return nil, err
 	}
 	return conn, nil
@@ -174,21 +169,75 @@ func (c *Connection) Parse(sql string) (*Statements, error) {
 	if c == nil || c.h == nil {
 		return nil, errClosed
 	}
-	if strings.IndexByte(sql, 0) >= 0 {
-		return nil, errors.New("capi2: SQL contains NUL")
+	data, err := cString(sql, "SQL")
+	if err != nil {
+		return nil, err
 	}
-	if !utf8.ValidString(sql) {
-		return nil, errors.New("capi2: invalid UTF-8 SQL")
-	}
-	data := C.CString(sql)
 	defer C.free(unsafe.Pointer(data))
 	iterator := &Statements{}
 	var info C.duckdb_v2_error_info_handle
 	code := C.capi2_parse(c.h, data, &iterator.h, &info)
-	if err := check(code, info, "parsing SQL"); err != nil {
+	if err := check(code, &info, "parsing SQL"); err != nil {
 		return nil, err
 	}
 	return iterator, nil
+}
+
+// Execute borrows the statement. Execution can fail later during Drain or Fetch.
+func (c *Connection) Execute(statement *Statement) (*Result, error) {
+	if c == nil || c.h == nil || statement == nil || statement.h == nil {
+		return nil, errClosed
+	}
+	result := &Result{}
+	var info C.duckdb_v2_error_info_handle
+	code := C.capi2_execute(c.h, statement.h, &result.h, &info)
+	if err := check(code, &info, "executing statement"); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// Query executes exactly one SQL statement and releases the parser and statement.
+//
+//nolint:nonamedreturns // Native cleanup failures must be included in the returned error.
+func (c *Connection) Query(sql string) (result *Result, err error) {
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, result.Close())
+			result = nil
+		}
+	}()
+	iterator, err := c.Parse(sql)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, iterator.Close()) }()
+	statement, err := iterator.Next()
+	if err != nil {
+		return nil, err
+	}
+	if statement == nil {
+		return nil, errors.New("capi2: expected one SQL statement")
+	}
+	defer func() { err = errors.Join(err, statement.Close()) }()
+	extra, err := iterator.Next()
+	if err != nil {
+		return nil, err
+	}
+	if extra != nil {
+		return nil, errors.Join(errors.New("capi2: expected one SQL statement"), extra.Close())
+	}
+	return c.Execute(statement)
+}
+
+// Interrupt may run concurrently with execution, but not with Connection.Close.
+func (c *Connection) Interrupt() error {
+	if c == nil || c.h == nil {
+		return errClosed
+	}
+	var info C.duckdb_v2_error_info_handle
+	code := C.capi2_interrupt(c.h, &info)
+	return check(code, &info, "interrupting connection")
 }
 
 // Next returns nil at end of input. Each statement is independently owned.
@@ -199,7 +248,7 @@ func (s *Statements) Next() (*Statement, error) {
 	statement := &Statement{}
 	var info C.duckdb_v2_error_info_handle
 	code := C.capi2_iterator_next(s.h, &statement.h, &info)
-	if err := check(code, info, "reading next statement"); err != nil {
+	if err := check(code, &info, "reading next statement"); err != nil {
 		return nil, err
 	}
 	if statement.h == nil {
@@ -222,20 +271,6 @@ func (s *Statement) Close() error {
 	return check(C.capi2_statement_destroy(&s.h), nil, "destroying statement")
 }
 
-// Execute borrows the statement. Execution can fail later during Drain or Fetch.
-func (c *Connection) Execute(statement *Statement) (*Result, error) {
-	if c == nil || c.h == nil || statement == nil || statement.h == nil {
-		return nil, errClosed
-	}
-	result := &Result{}
-	var info C.duckdb_v2_error_info_handle
-	code := C.capi2_execute(c.h, statement.h, &result.h, &info)
-	if err := check(code, info, "executing statement"); err != nil {
-		return nil, err
-	}
-	return result, nil
-}
-
 // Close aborts unfinished execution. Call Drain to complete side effects first.
 func (r *Result) Close() error {
 	if r == nil || r.h == nil {
@@ -251,7 +286,7 @@ func (r *Result) Drain() (uint64, error) {
 	var changed C.idx_t
 	var info C.duckdb_v2_error_info_handle
 	code := C.capi2_drain(r.h, &changed, &info)
-	if err := check(code, info, "draining result"); err != nil {
+	if err := check(code, &info, "draining result"); err != nil {
 		return 0, err // changed is unspecified on failure
 	}
 	return uint64(changed), nil
@@ -265,13 +300,43 @@ func (r *Result) Fetch() (*Chunk, error) {
 	chunk := &Chunk{}
 	var info C.duckdb_v2_error_info_handle
 	code := C.capi2_fetch(r.h, &chunk.h, &info)
-	if err := check(code, info, "fetching chunk"); err != nil {
+	if err := check(code, &info, "fetching chunk"); err != nil {
 		return nil, err
 	}
 	if chunk.h == nil {
 		return nil, nil
 	}
 	return chunk, nil
+}
+
+// Columns copies schema names before releasing the owned schema and its borrowed fields.
+//
+//nolint:nonamedreturns // Include owned-schema cleanup failures.
+func (r *Result) Columns() (columns []string, err error) {
+	if r == nil || r.h == nil {
+		return nil, errClosed
+	}
+	var schema C.duckdb_v2_schema_handle
+	var info C.duckdb_v2_error_info_handle
+	code := C.capi2_schema(r.h, &schema, &info)
+	if err = check(code, &info, "reading result schema"); err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, check(C.capi2_schema_destroy(&schema), nil, "destroying schema")) }()
+	var count C.idx_t
+	code = C.capi2_schema_count(schema, &count, &info)
+	if err = check(code, &info, "reading column count"); err != nil {
+		return nil, err
+	}
+	for index := C.idx_t(0); index < count; index++ {
+		var name C.duckdb_v2_identifier_t
+		code = C.capi2_schema_field(schema, index, &name, &info)
+		if err = check(code, &info, "reading column name"); err != nil {
+			return nil, err
+		}
+		columns = append(columns, C.GoStringN(name.ptr, C.int(name.len)))
+	}
+	return columns, nil
 }
 
 func (c *Chunk) Close() error {
@@ -288,36 +353,58 @@ func (c *Chunk) Size() (uint64, error) {
 	var size C.idx_t
 	var info C.duckdb_v2_error_info_handle
 	code := C.capi2_chunk_size(c.h, &size, &info)
-	if err := check(code, info, "reading chunk size"); err != nil {
+	if err := check(code, &info, "reading chunk size"); err != nil {
 		return 0, err
 	}
 	return uint64(size), nil
 }
 
-// Int64 is a single-cell correctness bridge, not a vectorized hot path.
-func (c *Chunk) Int64(column, row uint64) (int64, error) {
+// Value is a correctness bridge for the experiment: BIGINT, VARCHAR and NULL.
+// Other SQL types must be cast explicitly until their conversions are ported.
+//
+//nolint:nonamedreturns // Include owned-value cleanup failures.
+func (c *Chunk) Value(column, row uint64) (out any, err error) {
 	if c == nil || c.h == nil {
-		return 0, errClosed
+		return nil, errClosed
 	}
 	var vector C.duckdb_v2_vector_handle // borrowed from the chunk
 	var info C.duckdb_v2_error_info_handle
 	code := C.capi2_chunk_vector(c.h, C.idx_t(column), &vector, &info)
-	if err := check(code, info, "reading chunk vector"); err != nil {
-		return 0, err
+	if err = check(code, &info, "reading vector"); err != nil {
+		return nil, err
 	}
 	var value C.duckdb_v2_value_handle
-	info = nil
 	code = C.capi2_vector_value(vector, C.idx_t(row), &value, &info)
-	if err := check(code, info, "reading vector value"); err != nil {
-		return 0, err
+	if err = check(code, &info, "reading value"); err != nil {
+		return nil, err
 	}
-	var out C.int64_t
-	info = nil
-	code = C.capi2_value_bigint(value, &out, &info)
-	err := check(code, info, "reading BIGINT value")
-	err = errors.Join(err, check(C.capi2_value_destroy(&value), nil, "destroying value"))
-	if err != nil {
-		return 0, err
+	defer func() { err = errors.Join(err, check(C.capi2_value_destroy(&value), nil, "destroying value")) }()
+	var isNull C.bool
+	code = C.capi2_value_null(value, &isNull, &info)
+	if err = check(code, &info, "checking NULL"); err != nil || bool(isNull) {
+		return nil, err
 	}
-	return int64(out), nil
+	var id C.DUCKDB_V2_LOGICAL_TYPE_ID
+	code = C.capi2_value_id(value, &id, &info)
+	if err = check(code, &info, "reading value type"); err != nil {
+		return nil, err
+	}
+	switch id {
+	case C.DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT:
+		var number C.int64_t
+		code = C.capi2_value_bigint(value, &number, &info)
+		if err = check(code, &info, "reading BIGINT"); err != nil {
+			return nil, err
+		}
+		return int64(number), nil
+	case C.DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR:
+		var text C.duckdb_v2_str
+		code = C.capi2_value_text(value, &text, &info)
+		if err = check(code, &info, "reading VARCHAR"); err != nil {
+			return nil, err
+		}
+		return C.GoStringN(text.ptr, C.int(text.len)), nil
+	default:
+		return nil, fmt.Errorf("capi2: unsupported result type %d; cast to BIGINT or VARCHAR", id)
+	}
 }
