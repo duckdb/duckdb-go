@@ -90,6 +90,13 @@ Registration still runs per database, independently of table installation.
 General extension packaging, static extension builds, distinct hosts, and
 unloading/reloading Go shared objects are outside this experiment.
 
+The shared object must contain the process's only Go runtime.
+Use a native host, not a Go application (including either Go driver), and do not
+load another independently built Go shared object into that process.
+Go does not support that runtime composition, even where simple cases happen to
+work ([golang/go#65050](https://github.com/golang/go/issues/65050),
+[golang/go#71099](https://github.com/golang/go/issues/71099)).
+
 The `Extension` bridge borrows the entrypoint context and extension handle only
 for initialization, then invalidates them.
 It neither destroys these handles nor keeps them in scalar callback state.
@@ -117,8 +124,10 @@ Custom builds and development source IDs require their own matching provenance.
 symbol graphs, probes NULL API acquisition and distinct-host rejection without
 an engine in the process, and exercises successful loads, handled and unhandled registration failure,
 initialization/callback panics, callbacks after initialization, and repeated and
-concurrent loads through the pinned embedded host.
-The test uses Go and the configured C compiler, not an installed DuckDB CLI.
+concurrent loads through a native C host linked to the same pinned artifacts as
+the enclosing tests.
+The static/dynamic test scripts pass their linking mode and flags to this host.
+The test uses Go, Bash, and the configured C compiler, not an installed DuckDB CLI.
 Outer race tests do not instrument the nested c-shared build.
 
 Appender/Arrow porting and native publishing remain separate work.

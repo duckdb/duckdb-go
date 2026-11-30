@@ -13,8 +13,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-
-	"github.com/duckdb/duckdb-go/v2/internal/capi2"
 )
 
 // The footer layout mirrors DuckDB 2.0.1 scripts/append_metadata.cmake:
@@ -32,10 +30,6 @@ func extensionFooter(platform, version, abi string) []byte {
 }
 
 func TestGoExtension(t *testing.T) {
-	if library := os.Getenv("CAPI2_EXTENSION_PATH"); library != "" {
-		testExtensionHost(t, library, os.Getenv("CAPI2_EXTENSION_CASE"))
-		return
-	}
 	dir := t.TempDir()
 	library := filepath.Join(dir, "capi2demo.duckdb_extension")
 	// Build mode is explicit, independent of the embedded host's linking mode.
@@ -68,6 +62,11 @@ func TestGoExtension(t *testing.T) {
 	require.Contains(t, string(output), "distinct host rejected through candidate accessors")
 	image, err := os.ReadFile(library)
 	require.NoError(t, err)
+	// A c-shared library must own the process's only Go runtime. In particular,
+	// do not load it into this Go test binary (golang/go#65050, golang/go#71099).
+	host := filepath.Join(dir, "extension-host")
+	output, err = exec.Command("bash", "testdata/extension_host/build.sh", host).CombinedOutput()
+	require.NoError(t, err, "%s", output)
 	platform := extensionPlatform(t)
 	for _, mode := range []string{"success", "handled-error", "wrong-version", "stable-abi", "init-panic", "stateful-error", "registration-failure", "callback-panic", "callback-error"} {
 		t.Run(mode, func(t *testing.T) {
@@ -80,14 +79,17 @@ func TestGoExtension(t *testing.T) {
 			}
 			path := filepath.Join(t.TempDir(), "capi2demo.duckdb_extension")
 			require.NoError(t, os.WriteFile(path, bytes.Join([][]byte{image, extensionFooter(platform, version, abi)}, nil), 0o600))
-			binary, binaryErr := os.Executable()
-			require.NoError(t, binaryErr)
-			cmd := exec.Command(binary, "-test.run=^TestGoExtension$", "-test.v")
-			cmd.Env = append(os.Environ(), "CAPI2_EXTENSION_PATH="+path, "CAPI2_EXTENSION_CASE="+mode,
-				"CAPI2_EXTENSION_TEST="+mode, "CAPI2_EXTENSION_MARKER="+filepath.Join(t.TempDir(), "initialized"))
+			marker := filepath.Join(t.TempDir(), "initialized")
+			cmd := exec.Command(host, "LOAD '"+strings.ReplaceAll(path, "'", "''")+"'", mode)
+			cmd.Env = append(os.Environ(), "CAPI2_EXTENSION_TEST="+mode, "CAPI2_EXTENSION_MARKER="+marker)
 			output, err := cmd.CombinedOutput()
 			require.NoError(t, err, "%s", output)
 			require.NotContains(t, string(output), "capi2: cleanup panic")
+			if mode == "wrong-version" || mode == "stable-abi" {
+				require.NoFileExists(t, marker, "rejection must precede dlopen and Go init")
+			} else {
+				require.FileExists(t, marker)
+			}
 		})
 	}
 }
@@ -104,85 +106,4 @@ func extensionPlatform(t *testing.T) string {
 	_, err = result.Drain()
 	require.NoError(t, err)
 	return value.(string)
-}
-
-func extensionConnection(t *testing.T) *capi2.Connection {
-	t.Helper()
-	env := newEnvironment(t)
-	instance, err := env.NewInstance(map[string]string{"allow_unsigned_extensions": "true"})
-	require.NoError(t, err)
-	closeOnCleanup(t, instance)
-	require.NoError(t, instance.Attach(":memory:"))
-	return connect(t, instance)
-}
-
-func testExtensionHost(t *testing.T, library, mode string) {
-	conn := extensionConnection(t)
-	load := func(conn *capi2.Connection) error {
-		result, err := conn.Query("LOAD '" + strings.ReplaceAll(library, "'", "''") + "'")
-		if err != nil {
-			return err
-		}
-		defer func() { require.NoError(t, result.Close()) }()
-		_, err = result.Drain()
-		return err
-	}
-	err := load(conn)
-	switch mode {
-	case "wrong-version", "stable-abi":
-		require.Error(t, err)
-		require.NoFileExists(t, os.Getenv("CAPI2_EXTENSION_MARKER"), "rejection must precede dlopen and Go init")
-		return
-	case "init-panic":
-		require.ErrorContains(t, err, "prototype init panic")
-	case "stateful-error":
-		require.ErrorContains(t, err, "prototype stateful error")
-	case "registration-failure":
-		require.Error(t, err)
-	default:
-		require.NoError(t, err)
-	}
-	require.FileExists(t, os.Getenv("CAPI2_EXTENSION_MARKER"))
-	if mode == "init-panic" || mode == "stateful-error" || mode == "registration-failure" {
-		// Failure must leave the host usable and its borrowed error slot intact.
-		require.Equal(t, int64(19), readInt64(t, conn, "SELECT 19::BIGINT"))
-		return
-	}
-	result := query(t, conn, "SELECT capi2_answer()")
-	if mode == "callback-panic" || mode == "callback-error" {
-		_, err := result.Drain()
-		require.ErrorContains(t, err, "prototype callback")
-		require.NoError(t, result.Close())
-		require.Equal(t, int64(31), readInt64(t, conn, "SELECT 31::BIGINT"))
-		return
-	}
-	chunk, err := result.Fetch()
-	require.NoError(t, err)
-	value, err := chunk.Int64(0, 0)
-	require.NoError(t, err)
-	require.Equal(t, int64(73), value)
-	require.NoError(t, chunk.Close())
-	_, err = result.Drain()
-	require.NoError(t, err)
-	require.NoError(t, result.Close())
-	require.NoError(t, load(conn)) // Repeated LOAD on one instance is harmless.
-	// Fresh instances run per-load registration again. Concurrent loads never
-	// replace the immutable table read by callbacks on an existing instance.
-	others := []*capi2.Connection{extensionConnection(t), extensionConnection(t)}
-	active := query(t, conn, "SELECT capi2_answer() FROM range(200000)")
-	errs := make(chan error, len(others)+1)
-	go func() {
-		_, err := active.Drain()
-		errs <- err
-	}()
-	for _, other := range others {
-		go func() { errs <- load(other) }()
-	}
-	for range len(others) + 1 {
-		require.NoError(t, <-errs)
-	}
-	require.NoError(t, active.Close())
-	for _, other := range append(others, conn) {
-		require.Equal(t, int64(73*4099), readInt64(t, other, "SELECT sum(capi2_answer())::BIGINT FROM range(4099)"))
-	}
 }
