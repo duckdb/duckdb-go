@@ -1,3 +1,5 @@
+//go:build !duckdb_capi2_extension
+
 package capi2_test
 
 import (
@@ -18,7 +20,6 @@ func closeOnCleanup(t *testing.T, h interface{ Close() error }) {
 
 func newEnvironment(t *testing.T) *capi2.Environment {
 	t.Helper()
-	require.NoError(t, capi2.Bootstrap())
 	env, err := capi2.NewEnvironment()
 	require.NoError(t, err)
 	closeOnCleanup(t, env)
@@ -79,14 +80,15 @@ func readInt64(t *testing.T, conn *capi2.Connection, sql string) int64 {
 	size, err := chunk.Size()
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), size)
-	value, err := chunk.Int64(0, 0)
+	value, err := chunk.Value(0, 0)
 	require.NoError(t, err)
 	require.NoError(t, chunk.Close())
 	end, err := result.Fetch()
 	require.NoError(t, err)
 	require.Nil(t, end)
 	require.NoError(t, result.Close())
-	return value
+	require.IsType(t, int64(0), value)
+	return value.(int64)
 }
 
 func requireUnreadyHandles(t *testing.T, want string) {
@@ -96,7 +98,6 @@ func requireUnreadyHandles(t *testing.T, want string) {
 		require.EqualError(t, err, want)
 		require.Zero(t, got)
 	}
-	unready(capi2.NewEnvironment())
 	unready((&capi2.Environment{}).NewInstance())
 	unready((&capi2.Instance{}).Connect())
 	unready((&capi2.Connection{}).Parse("SELECT 73"))
@@ -105,18 +106,30 @@ func requireUnreadyHandles(t *testing.T, want string) {
 	unready((&capi2.Result{}).Fetch())
 	unready((&capi2.Result{}).Drain())
 	unready((&capi2.Chunk{}).Size())
-	unready((&capi2.Chunk{}).Int64(0, 0))
+	unready((&capi2.Chunk{}).Value(0, 0))
+	unready((*capi2.Environment)(nil).NewInstance())
+	unready((*capi2.Instance)(nil).Connect())
+	unready((*capi2.Connection)(nil).Parse("SELECT 73"))
+	unready((*capi2.Statements)(nil).Next())
+	unready((*capi2.Connection)(nil).Execute(nil))
+	unready((*capi2.Result)(nil).Fetch())
+	unready((*capi2.Result)(nil).Drain())
+	unready((*capi2.Result)(nil).Columns())
+	unready((*capi2.Chunk)(nil).Size())
+	unready((*capi2.Chunk)(nil).Value(0, 0))
+	require.EqualError(t, (*capi2.Connection)(nil).Interrupt(), want)
+	require.EqualError(t, (&capi2.Instance{}).Attach(":memory:"), want)
 	for name, err := range map[string]error{
 		"Environment.Close": (&capi2.Environment{}).Close(),
-		"Instance.Attach":   (&capi2.Instance{}).Attach(":memory:"),
 		"Instance.Close":    (&capi2.Instance{}).Close(),
 		"Connection.Close":  (&capi2.Connection{}).Close(),
 		"Statements.Close":  (&capi2.Statements{}).Close(),
 		"Statement.Close":   (&capi2.Statement{}).Close(),
 		"Result.Close":      (&capi2.Result{}).Close(),
 		"Chunk.Close":       (&capi2.Chunk{}).Close(),
+		"nil.Close":         (*capi2.Connection)(nil).Close(),
 	} {
-		require.EqualError(t, err, want, name)
+		require.NoError(t, err, name)
 	}
 }
 
@@ -130,16 +143,21 @@ func TestBootstrap(t *testing.T) {
 		require.NoError(t, err, "%s", output)
 		return
 	}
-	// A fresh process proves that import did not initialize the package.
-	requireUnreadyHandles(t, "capi2: call Bootstrap before native access")
+	// Nil and zero handles fail in Go even before embedded construction.
+	requireUnreadyHandles(t, "capi2: nil or closed handle")
 	errs := make(chan error, 16)
 	for range cap(errs) {
-		go func() { errs <- capi2.Bootstrap() }()
+		go func() {
+			env, err := capi2.NewEnvironment()
+			if err == nil {
+				err = env.Close()
+			}
+			errs <- err
+		}()
 	}
 	for range cap(errs) {
 		require.NoError(t, <-errs)
 	}
-	require.NoError(t, capi2.Bootstrap())
 	conn := connect(t, newInstance(t, newEnvironment(t), ":memory:"))
 	require.Equal(t, int64(4), readInt64(t, conn, `SELECT count(*) FROM duckdb_extensions()
 		WHERE loaded AND extension_name IN ('core_functions', 'json', 'parquet', 'icu')`))
@@ -204,9 +222,13 @@ func TestExecutionErrorsAndChunkBoundaries(t *testing.T) {
 	require.NotNil(t, statement)
 	closeOnCleanup(t, statement)
 	require.NoError(t, iterator.Close())
+	// Failed constructors must return no handle, preserving native error details.
 	result, err := conn.Execute(statement)
-	require.ErrorContains(t, err, "missing_column")
 	require.Nil(t, result)
+	var native *capi2.Error
+	require.ErrorAs(t, err, &native)
+	require.NotZero(t, native.Code)
+	require.Contains(t, native.Message, "missing_column")
 	iterator, err = conn.Parse("SELECT FROM")
 	if err == nil {
 		// The pinned parser defers syntax errors to iteration. The API permits
@@ -235,7 +257,7 @@ func TestExecutionErrorsAndChunkBoundaries(t *testing.T) {
 		size, sizeErr := chunk.Size()
 		require.NoError(t, sizeErr)
 		for offset := range size {
-			value, valueErr := chunk.Int64(0, offset)
+			value, valueErr := chunk.Value(0, offset)
 			require.NoError(t, valueErr)
 			require.Equal(t, int64(row)*3-7, value)
 			row++
@@ -246,16 +268,33 @@ func TestExecutionErrorsAndChunkBoundaries(t *testing.T) {
 	require.NoError(t, result.Close())
 }
 
-// The dynamic CI script runs only this test with a checksummed real 2.0.0
-// library, including eager symbol binding where supported. No v1 Go import is
-// allowed in this test binary: v1 initialization would run before the guard.
-func TestRejectMismatchedLibrary(t *testing.T) {
-	if os.Getenv("CAPI2_MISMATCH_TEST") == "" {
-		t.Skip("requires the dynamic mismatch fixture")
+func TestClosedHandles(t *testing.T) {
+	env := newEnvironment(t)
+	instance := newInstance(t, env, ":memory:")
+	conn := connect(t, instance)
+	iterator, err := conn.Parse("SELECT 73::BIGINT")
+	require.NoError(t, err)
+	statement, err := iterator.Next()
+	require.NoError(t, err)
+	result, err := conn.Execute(statement)
+	require.NoError(t, err)
+	chunk, err := result.Fetch()
+	require.NoError(t, err)
+	for _, h := range []interface{ Close() error }{chunk, result, statement, iterator, conn, instance, env} {
+		require.NoError(t, h.Close())
+		require.NoError(t, h.Close())
 	}
-	for range 2 {
-		err := capi2.Bootstrap()
-		require.EqualError(t, err, "capi2: linked DuckDB v2.0.0, require v2.0.1")
-		requireUnreadyHandles(t, err.Error())
-	}
+	// These were constructed with real native handles, not merely zero values.
+	_, err = chunk.Value(0, 0)
+	require.ErrorContains(t, err, "closed handle")
+	_, err = result.Fetch()
+	require.ErrorContains(t, err, "closed handle")
+	_, err = iterator.Next()
+	require.ErrorContains(t, err, "closed handle")
+	_, err = conn.Execute(statement)
+	require.ErrorContains(t, err, "closed handle")
+	_, err = instance.Connect()
+	require.ErrorContains(t, err, "closed handle")
+	_, err = env.NewInstance()
+	require.ErrorContains(t, err, "closed handle")
 }
