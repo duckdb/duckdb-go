@@ -253,6 +253,12 @@ var (
 			resultCount: 1,
 		},
 		{
+			udf:         &constTableUDF[time.Time]{value: time.Date(2006, 7, 8, 12, 34, 59, 123456789, time.UTC), t: TYPE_TIMESTAMP_TZ_NS},
+			name:        "constTableUDF_timestamp_tz_ns",
+			query:       `SELECT * FROM %s(CAST('2006-07-08 12:34:59.123456789+00' AS TIMESTAMPTZ_NS))`,
+			resultCount: 1,
+		},
+		{
 			udf:         &unionTableUDF{},
 			name:        "unionTableUDF",
 			query:       `SELECT * FROM %s(4)`,

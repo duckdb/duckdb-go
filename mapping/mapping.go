@@ -8,6 +8,7 @@ import (
 
 type Type = bindings.Type
 
+//nolint:dupl // Enum alias lists look alike.
 const (
 	TypeInvalid        = bindings.TypeInvalid
 	TypeBoolean        = bindings.TypeBoolean
@@ -43,6 +44,7 @@ const (
 	TypeBit            = bindings.TypeBit
 	TypeTimeTZ         = bindings.TypeTimeTZ
 	TypeTimestampTZ    = bindings.TypeTimestampTZ
+	TypeTimestampTZNS  = bindings.TypeTimestampTZNS
 	TypeAny            = bindings.TypeAny
 	TypeBigNum         = bindings.TypeBigNum
 	TypeSQLNull        = bindings.TypeSQLNull
@@ -113,6 +115,7 @@ const (
 
 type ErrorType = bindings.ErrorType
 
+//nolint:dupl // Enum alias lists look alike.
 const (
 	ErrorTypeInvalid              = bindings.ErrorTypeInvalid
 	ErrorTypeOutOfRange           = bindings.ErrorTypeOutOfRange
@@ -513,6 +516,7 @@ var (
 	CreateTimestampS    = bindings.CreateTimestampS
 	CreateTimestampMS   = bindings.CreateTimestampMS
 	CreateTimestampNS   = bindings.CreateTimestampNS
+	CreateTimestampTZNS = bindings.CreateTimestampTZNS
 	CreateInterval      = bindings.CreateInterval
 	CreateBlob          = bindings.CreateBlob
 	CreateBit           = bindings.CreateBit
@@ -541,6 +545,7 @@ var (
 	GetTimestampS       = bindings.GetTimestampS
 	GetTimestampMS      = bindings.GetTimestampMS
 	GetTimestampNS      = bindings.GetTimestampNS
+	GetTimestampTZNS    = bindings.GetTimestampTZNS
 	GetInterval         = bindings.GetInterval
 	GetValueType        = bindings.GetValueType
 	GetBlob             = bindings.GetBlob

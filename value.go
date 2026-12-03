@@ -55,6 +55,9 @@ func getValue(v mapping.Value) (any, error) {
 	case TYPE_TIMESTAMP_NS:
 		ts := mapping.GetTimestampNS(v)
 		return getTSNS(&ts), nil
+	case TYPE_TIMESTAMP_TZ_NS:
+		ts := mapping.GetTimestampTZNS(v)
+		return getTSNS(&ts), nil
 	case TYPE_TIMESTAMP, TYPE_TIMESTAMP_TZ:
 		ts := mapping.GetTimestamp(v)
 		return getTS(t, &ts), nil
@@ -199,6 +202,12 @@ func createPrimitiveValueRaw(t mapping.Type, v any) (mapping.Value, error) {
 			return mapping.Value{}, err
 		}
 		return mapping.CreateTimestampNS(vv), nil
+	case TYPE_TIMESTAMP_TZ_NS:
+		vv, err := inferTimestampNS(v)
+		if err != nil {
+			return mapping.Value{}, err
+		}
+		return mapping.CreateTimestampTZNS(vv), nil
 	case TYPE_DATE:
 		vv, err := inferDate(v)
 		if err != nil {

@@ -92,7 +92,7 @@ func (vec *vector) init(logicalType mapping.LogicalType, colIdx int) error {
 		initNumeric[float32](vec, t)
 	case TYPE_DOUBLE:
 		initNumeric[float64](vec, t)
-	case TYPE_TIMESTAMP, TYPE_TIMESTAMP_S, TYPE_TIMESTAMP_MS, TYPE_TIMESTAMP_NS, TYPE_TIMESTAMP_TZ:
+	case TYPE_TIMESTAMP, TYPE_TIMESTAMP_S, TYPE_TIMESTAMP_MS, TYPE_TIMESTAMP_NS, TYPE_TIMESTAMP_TZ, TYPE_TIMESTAMP_TZ_NS:
 		vec.initTS(t)
 	case TYPE_DATE:
 		vec.initDate()

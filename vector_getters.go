@@ -55,7 +55,7 @@ func (vec *vector) getTS(t Type, rowIdx mapping.IdxT) time.Time {
 	case TYPE_TIMESTAMP_MS:
 		val := getPrimitive[mapping.TimestampMS](vec, rowIdx)
 		return getTSMS(&val)
-	case TYPE_TIMESTAMP_NS:
+	case TYPE_TIMESTAMP_NS, TYPE_TIMESTAMP_TZ_NS:
 		val := getPrimitive[mapping.TimestampNS](vec, rowIdx)
 		return getTSNS(&val)
 	default:

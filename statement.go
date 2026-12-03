@@ -257,9 +257,17 @@ func (s *Stmt) bindTimestamp(val driver.NamedValue, t Type, n int) (mapping.Stat
 		if err != nil {
 			return mapping.StateError, err
 		}
-		tMS := mapping.CreateTimestampNS(v)
-		state = mapping.BindValue(*s.preparedStmt, mapping.IdxT(n+1), tMS)
-		mapping.DestroyValue(&tMS)
+		tNS := mapping.CreateTimestampNS(v)
+		state = mapping.BindValue(*s.preparedStmt, mapping.IdxT(n+1), tNS)
+		mapping.DestroyValue(&tNS)
+	case TYPE_TIMESTAMP_TZ_NS:
+		v, err := inferTimestampNS(val.Value)
+		if err != nil {
+			return mapping.StateError, err
+		}
+		tzNS := mapping.CreateTimestampTZNS(v)
+		state = mapping.BindValue(*s.preparedStmt, mapping.IdxT(n+1), tzNS)
+		mapping.DestroyValue(&tzNS)
 	}
 	return state, nil
 }
@@ -402,7 +410,7 @@ func (s *Stmt) bindComplexValue(val driver.NamedValue, n int, t Type, name strin
 	switch t {
 	case TYPE_UUID:
 		return s.bindUUID(val, n)
-	case TYPE_TIMESTAMP, TYPE_TIMESTAMP_TZ, TYPE_TIMESTAMP_S, TYPE_TIMESTAMP_MS, TYPE_TIMESTAMP_NS:
+	case TYPE_TIMESTAMP, TYPE_TIMESTAMP_TZ, TYPE_TIMESTAMP_S, TYPE_TIMESTAMP_MS, TYPE_TIMESTAMP_NS, TYPE_TIMESTAMP_TZ_NS:
 		return s.bindTimestamp(val, t, n)
 	case TYPE_DATE:
 		return s.bindDate(val, n)
