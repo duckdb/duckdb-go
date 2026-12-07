@@ -29,10 +29,11 @@ import (
 	"strings"
 
 	"github.com/duckdb/duckdb-go/v2/internal/capi2"
+	"github.com/duckdb/duckdb-go/v2/internal/capi2/embedded"
 )
 
 func main() {
-	if err := capi2.Bootstrap(); err != nil {
+	if err := embedded.Bootstrap(); err != nil {
 		panic(err)
 	}
 	if code := C.capi2_registration_control(); code != 0 {

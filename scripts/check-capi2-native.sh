@@ -5,7 +5,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 MODE=${1:?prebuilt, static, or dynamic}
-PIN=internal/capi2/manifest.json
+PIN=internal/capi2/embedded/manifest.json
 PLATFORM="$(go env GOOS)-$(go env GOARCH)"
 
 if command -v sha256sum >/dev/null; then
