@@ -676,15 +676,59 @@ func TestStreamingResultsCancelDuringDrainIsReported(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(WithStreamingResults(context.Background()))
 		defer cancel()
+		rows, err := tx.QueryContext(ctx, nextvalQuery)
+		require.NoError(t, err)
+		defer closeRowsWrapper(t, rows)
+		require.True(t, rows.Next())
+		// Start cancellation after the first row, so it interrupts Close's drain
+		// rather than query setup or the first fetch on a slow runner.
 		time.AfterFunc(200*time.Millisecond, cancel)
-		var v int64
-		require.ErrorIs(t, tx.QueryRowContext(ctx, nextvalQuery).Scan(&v), context.Canceled)
+		require.ErrorIs(t, rows.Close(), context.Canceled)
 
 		err = tx.Commit()
 		require.ErrorIs(t, err, errCommit)
 		require.ErrorIs(t, err, context.Canceled)
 		require.Zero(t, countTableRows(t, db))
 	})
+}
+
+// A failed fetch can abort the native transaction before Rows.Close is called.
+// Commit must report that failure, not silently succeed after losing prior writes.
+func TestStreamingResultsCanceledFetchMakesCommitFail(t *testing.T) {
+	db := openDbWrapper(t, ``)
+	defer closeDbWrapper(t, db)
+	db.SetMaxOpenConns(1)
+	createTable(t, db, `CREATE TABLE t(i BIGINT)`)
+	createTable(t, db, `CREATE SEQUENCE s`)
+
+	tx, err := db.Begin()
+	require.NoError(t, err)
+	_, err = tx.Exec(`INSERT INTO t VALUES (1)`)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(WithStreamingResults(context.Background()))
+	defer cancel()
+	// The aggregate cannot produce its first row before cancellation. nextval
+	// gives the interrupted statement side effects, as in the close-time test.
+	rows, err := tx.QueryContext(ctx, `SELECT sum(nextval('s')) FROM range(1000000000000)`)
+	require.NoError(t, err)
+	defer closeRowsWrapper(t, rows)
+	time.AfterFunc(100*time.Millisecond, cancel)
+	require.False(t, rows.Next())
+	require.ErrorIs(t, rows.Err(), context.Canceled)
+	require.NoError(t, rows.Close())
+	err = tx.Commit()
+	require.ErrorIs(t, err, errCommit)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, countTableRows(t, db))
+
+	// The failure must not poison a subsequent transaction on the same connection.
+	tx, err = db.Begin()
+	require.NoError(t, err)
+	_, err = tx.Exec(`INSERT INTO t VALUES (2)`)
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+	require.Equal(t, int64(1), countTableRows(t, db))
 }
 
 // nestedQueryUDF runs a query on another connection with the context it is given, once,

@@ -233,6 +233,11 @@ func (r *rows) fetchChunk() (mapping.DataChunk, error) {
 	} else {
 		r.failed = true
 		r.fetchErr = err
+		if s := r.stream; s != nil && s.inTx {
+			// A failed fetch can abort the transaction. Close skips an already
+			// failed result, so retain the failure here for Commit to report.
+			s.conn.txErr = errors.Join(s.conn.txErr, s.canceled(), err)
+		}
 	}
 	if r.stream != nil {
 		r.stream.end()
@@ -291,8 +296,9 @@ func (r *rows) finishStream() error {
 		r.unread = true
 	}
 
-	if s.inTx {
-		// Commit closes open rows without returning their error, so it must fail on its own.
+	if s.inTx && !r.failed {
+		// fetchChunk records fetch failures. Also retain cancellations between
+		// chunks, so Commit cannot silently succeed after abandoning the query.
 		s.conn.txErr = errors.Join(s.conn.txErr, err)
 	}
 	return err
