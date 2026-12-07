@@ -203,7 +203,7 @@ jobs:
       - name: Run Lib Tests
         run: TAGS=duckdb_arrow make test.${{ matrix.link }}
       - name: Check C API v2 Pointer Rules
-        run: GOEXPERIMENT=cgocheck2 TAGS=debug_bindings,duckdb_arrow ./scripts/test-${{ matrix.link }}.sh ./internal/capi2/...
+        run: GOEXPERIMENT=cgocheck2 TAGS=debug_bindings,duckdb_arrow ./scripts/test-${{ matrix.link }}.sh ./internal/capi2/... ./experimental/capi2/...
       - name: Reject Loadable C API v2 Mismatch
         if: matrix.platform == 'linux-amd64' && matrix.link == 'dynamic'
         run: ./scripts/test-capi2-mismatch.sh
