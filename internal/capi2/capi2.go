@@ -1,5 +1,5 @@
 // Package capi2 wraps the pinned experimental C API v2. NewEnvironment gates
-// embedded native access.
+// embedded native access. Extension access is scoped to installed host callbacks.
 // Handles must not be copied or closed concurrently with their operations.
 // Close owned handles in dependency order. V1 handles are unrelated.
 package capi2

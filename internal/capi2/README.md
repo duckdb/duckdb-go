@@ -67,6 +67,60 @@ A separate wrapper executable checks that `NewEnvironment` returns the cached
 bootstrap error and no environment against the same mismatched library, also
 with eager symbol binding.
 Static tests also run an isolated identical/conflicting-registration control.
-The C shims compile with the upstream host-table macros, but no Go loadable
-extension, experimental driver, appender/Arrow port, or native publishing move
-is implemented here. Those remain later deliverables.
+
+## Host-table mode
+
+`duckdb_capi2_extension` excludes embedded bootstrap, direct native-module
+imports, static registration, and embedded linking directives.
+It does not register a second DuckDB or use a directly linked version function.
+`CAPI2_EXTENSION_ENTRYPOINT(name)` in `extension.h` defines the loadable entrypoint.
+It serializes loads and expands the upstream v2 entrypoint macro as a private
+bridge, which acquires and copies the table before calling Go, even if Go package
+initialization has already run.
+Go package initialization may set up Go state, but cannot call the host API.
+
+The prototype supports one stable DuckDB host per shared object.
+The first load installs its copied table. Later loads compare their candidate
+with it rather than overwriting live callback state, and reject a distinct host
+through that host's own error accessors.
+Registration still runs per database, independently of table installation.
+General extension packaging, static extension builds, distinct hosts, and
+unloading/reloading Go shared objects are outside this experiment.
+
+The shared object must contain the process's only Go runtime.
+Use a native host, not a Go application (including either Go driver), and do not
+load another independently built Go shared object into that process.
+Go does not support that runtime composition, even where simple cases happen to
+work ([golang/go#65050](https://github.com/golang/go/issues/65050),
+[golang/go#71099](https://github.com/golang/go/issues/71099)).
+
+The `Extension` bridge and callbacks borrow their handles and the host-owned
+error slot only for the call, never destroying them or keeping them in callback
+state. The entrypoint context already has an active transaction.
+Panics are contained at every Go callback boundary, and native opaque user data
+owns integer `cgo.Handle` tokens rather than Go pointers.
+Non-nil errors without a native failure code are reported as `INPUT_INVALID`.
+Forwarded `RUNTIME_INTERNAL` and `RUNTIME_FATAL` errors can invalidate the host
+database, just like engine-raised errors of those classes.
+
+At the 2.0.1 pin the extension loader rejects stable-ABI v2 extensions, despite
+some declarations having stable lifecycle labels.
+The prototype footer therefore declares `C_STRUCT_UNSTABLE`, the exact engine
+version, and the host platform.
+Allowing unsigned test extensions does not waive the version/platform check.
+Tests leave `allow_extensions_metadata_mismatch` disabled and verify rejection
+before library/Go initialization, separately from NULL API acquisition.
+Custom builds and development source IDs require their own matching provenance.
+
+`go test ./internal/capi2` builds the real extension, checks its dependency and
+symbol graphs, probes NULL API acquisition and distinct-host rejection without
+an engine in the process, and exercises successful loads, handled and unhandled registration failure,
+initialization/callback panics, callbacks after initialization, and repeated and
+concurrent loads through a native C host linked to the same pinned artifacts as
+the enclosing tests.
+The host runs SQL and expected-error steps supplied by the Go test table.
+The static/dynamic test scripts pass their linking mode and flags to this host.
+The test uses Go, Bash, and the configured C compiler, not an installed DuckDB CLI.
+Outer race tests do not instrument the nested c-shared build.
+
+Appender/Arrow porting and native publishing remain separate work.
