@@ -1,6 +1,7 @@
 # Experimental C API v2 wrappers
 
-This is an internal experimental C API v2 surface, not a second driver.
+Two small consumers exercise this internal surface: `experimental/capi2` and the
+Go c-shared extension in `testdata/extension`.
 The existing `duckdb` driver, mapping handles, and duckdb-go-bindings remain on v1.
 
 ## Pin and initialization
