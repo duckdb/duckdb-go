@@ -10,6 +10,7 @@ import (
 
 	_ "github.com/duckdb/duckdb-go/v2"
 	"github.com/duckdb/duckdb-go/v2/internal/capi2"
+	"github.com/duckdb/duckdb-go/v2/internal/capi2/embedded"
 )
 
 func TestCAPI2CoexistsWithV1(t *testing.T) {
@@ -21,8 +22,8 @@ func TestCAPI2CoexistsWithV1(t *testing.T) {
 	var value int
 	require.NoError(t, db.QueryRow("SELECT 19").Scan(&value))
 	require.Equal(t, 19, value)
-	require.NoError(t, capi2.Bootstrap())
-	require.NoError(t, capi2.Bootstrap())
+	require.NoError(t, embedded.Bootstrap())
+	require.NoError(t, embedded.Bootstrap())
 	env, err := capi2.NewEnvironment()
 	require.NoError(t, err)
 	defer func() { require.NoError(t, env.Close()) }()
@@ -47,7 +48,7 @@ func TestCAPI2CoexistsWithV1(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, chunk)
 	defer func() { require.NoError(t, chunk.Close()) }()
-	native, err := chunk.Int64(0, 0)
+	native, err := chunk.Value(0, 0)
 	require.NoError(t, err)
 	require.Equal(t, int64(73), native)
 	_, err = result.Drain()
