@@ -1,8 +1,18 @@
 #pragma once
 
-// Include duckdb_extension_v2.h before this header to dispatch these same bodies
-// through the host table. cgo calls real C functions, not function-pointer macros.
+// cgo calls real C functions, not function-pointer macros.
+#ifdef CAPI2_HOST_TABLE
+#include "include/duckdb_extension_v2.h"
+#ifndef _WIN32
+#pragma GCC visibility push(hidden)
+#endif
+DUCKDB_EXTENSION_EXTERN
+#ifndef _WIN32
+#pragma GCC visibility pop
+#endif
+#else
 #include "include/duckdb_v2.h"
+#endif
 
 #define CAPI2_STR(literal) {literal, sizeof(literal) - 1}
 
