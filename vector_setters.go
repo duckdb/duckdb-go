@@ -149,7 +149,7 @@ func setTS[S any](vec *vector, rowIdx mapping.IdxT, val S) error {
 			return err
 		}
 		setPrimitive(vec, rowIdx, ts)
-	case TYPE_TIMESTAMP_NS:
+	case TYPE_TIMESTAMP_NS, TYPE_TIMESTAMP_TZ_NS:
 		ts, err := inferTimestampNS(val)
 		if err != nil {
 			return err
@@ -603,7 +603,7 @@ func setVectorVal[S any](vec *vector, rowIdx mapping.IdxT, val S) error {
 		return setNumeric[S, float64](vec, rowIdx, val)
 	case TYPE_DECIMAL:
 		return setDecimal(vec, rowIdx, val)
-	case TYPE_TIMESTAMP, TYPE_TIMESTAMP_S, TYPE_TIMESTAMP_MS, TYPE_TIMESTAMP_NS, TYPE_TIMESTAMP_TZ:
+	case TYPE_TIMESTAMP, TYPE_TIMESTAMP_S, TYPE_TIMESTAMP_MS, TYPE_TIMESTAMP_NS, TYPE_TIMESTAMP_TZ, TYPE_TIMESTAMP_TZ_NS:
 		return setTS(vec, rowIdx, val)
 	case TYPE_DATE:
 		return setDate(vec, rowIdx, val)

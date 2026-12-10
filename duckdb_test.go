@@ -715,6 +715,12 @@ func TestTypeNamesAndScanTypes(t *testing.T) {
 			value:    time.Date(1992, time.September, 20, 8, 30, 0, 0, time.UTC),
 			typeName: "TIMESTAMPTZ",
 		},
+		// DUCKDB_TYPE_TIMESTAMP_TZ_NS
+		{
+			sql:      `SELECT '1992-09-20 11:30:00.123456789+03'::TIMESTAMPTZ_NS AS col`,
+			value:    time.Date(1992, time.September, 20, 8, 30, 0, 123456789, time.UTC),
+			typeName: "TIMESTAMPTZ_NS",
+		},
 		// DUCKDB_TYPE_UNION
 		{
 			sql:      `SELECT (123)::UNION(num INTEGER, str VARCHAR) AS col`,
