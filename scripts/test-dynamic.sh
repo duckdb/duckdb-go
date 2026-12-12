@@ -40,16 +40,19 @@ if ! verify "$ARCHIVE" >/dev/null 2>&1; then
 fi
 tar -xzf "$ARCHIVE" -C "$LIB_DIR"
 ./scripts/check-capi2-native.sh dynamic "$LIB_DIR" "$MANIFEST"
+export CAPI2_TEST_HOST_LINK_MODE=dynamic
 
 if [[ $PLATFORM == windows-* ]]; then
   # Link the import library and make duckdb.dll visible to the test executable.
   LIB_LINK_DIR="$(cygpath -m "$LIB_DIR")"
   export CGO_LDFLAGS="${CGO_LDFLAGS:+$CGO_LDFLAGS }\"-L$LIB_LINK_DIR\""
+  export CAPI2_TEST_HOST_LDFLAGS="-lduckdb"
   PATH="$LIB_DIR:$PATH" go test -tags="${TAGS:+$TAGS,}duckdb_use_lib" "$@"
   exit
 fi
 
 # Prefer the verified library over any inherited Linux library search path.
+export CAPI2_TEST_HOST_LDFLAGS="-L$LIB_DIR -Wl,-rpath,$LIB_DIR -lduckdb"
 LD_LIBRARY_PATH="$LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
   go test -tags="${TAGS:+$TAGS,}duckdb_use_lib" \
     -ldflags="-extldflags '-L$LIB_DIR -Wl,-rpath,$LIB_DIR'" "$@"
