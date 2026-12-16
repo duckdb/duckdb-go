@@ -396,36 +396,22 @@ func (s *Stmt) bindCompositeValue(val driver.NamedValue, n int) (mapping.State, 
 	return mapping.BindValue(*s.preparedStmt, mapping.IdxT(n+1), mappedVal), nil
 }
 
-// containsSQLNull reports whether lt is SQLNULL or nests it.
+// containsSQLNull reports whether lt is SQLNULL or a LIST or ARRAY of it, at
+// any depth: what an empty or all-nil slice binds as.
 func containsSQLNull(lt mapping.LogicalType) bool {
+	var child mapping.LogicalType
 	switch mapping.GetTypeId(lt) {
 	case TYPE_SQLNULL:
 		return true
 	case TYPE_LIST:
-		child := mapping.ListTypeChildType(lt)
-		defer mapping.DestroyLogicalType(&child)
-		return containsSQLNull(child)
+		child = mapping.ListTypeChildType(lt)
 	case TYPE_ARRAY:
-		child := mapping.ArrayTypeChildType(lt)
-		defer mapping.DestroyLogicalType(&child)
-		return containsSQLNull(child)
-	case TYPE_MAP:
-		key := mapping.MapTypeKeyType(lt)
-		defer mapping.DestroyLogicalType(&key)
-		value := mapping.MapTypeValueType(lt)
-		defer mapping.DestroyLogicalType(&value)
-		return containsSQLNull(key) || containsSQLNull(value)
-	case TYPE_STRUCT:
-		for i := range mapping.StructTypeChildCount(lt) {
-			child := mapping.StructTypeChildType(lt, i)
-			found := containsSQLNull(child)
-			mapping.DestroyLogicalType(&child)
-			if found {
-				return true
-			}
-		}
+		child = mapping.ArrayTypeChildType(lt)
+	default:
+		return false
 	}
-	return false
+	defer mapping.DestroyLogicalType(&child)
+	return containsSQLNull(child)
 }
 
 func (s *Stmt) tryBindComplexValue(val driver.NamedValue, n int) (mapping.State, error) {
