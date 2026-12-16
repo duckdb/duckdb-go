@@ -788,10 +788,10 @@ func TestPrepareComplexQueryParameter(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, res.Get())
 
-	// The statement type has already been bind as a SQL_NULL LIST in previous query
+	// The previous query bound a SQLNULL LIST, which must not become this value's type.
 	err = dynamicPrepare.QueryRow([]any{1}).Scan(&res)
 	require.NoError(t, err)
-	require.Equal(t, []any{nil}, res.Get())
+	require.Equal(t, []any{int64(1)}, res.Get())
 
 	ptr := &([]int64{1})[0]
 	ptrPrepare, err := db.Prepare(`SELECT * from (VALUES (?))`)
@@ -2327,4 +2327,55 @@ func TestBindDecimalErrors(t *testing.T) {
 		require.ErrorIs(t, err, errDecimalValueExceedsWidth)
 		require.ErrorContains(t, err, "index: 2")
 	})
+}
+
+// A parameter DuckDB cannot type when preparing takes the type of its first
+// binding. An empty slice binds as LIST(SQLNULL), and later values must not be
+// converted to that type: their elements would all become NULL.
+func TestReboundParameterAfterEmptySlice(t *testing.T) {
+	db := openDbWrapper(t, ``)
+	defer closeDbWrapper(t, db)
+
+	cases := []struct {
+		name  string
+		query string
+		args  func(h any) []any
+		empty any
+		want  map[string]any
+	}{
+		{
+			name:  "list",
+			query: `SELECT count(*) FILTER (WHERE list_contains($h, x)) FROM (SELECT unnest($ids) AS x)`,
+			args:  func(h any) []any { return []any{sql.Named("ids", []any{"a", "b"}), sql.Named("h", h)} },
+			empty: []any{},
+		},
+		{
+			name:  "typed slice",
+			query: `SELECT count(*) FILTER (WHERE list_contains($h, x)) FROM (SELECT unnest($ids) AS x)`,
+			args:  func(h any) []any { return []any{sql.Named("ids", []string{"a", "b"}), sql.Named("h", h)} },
+			empty: []string{},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			prepared, err := db.PrepareContext(context.Background(), c.query)
+			require.NoError(t, err)
+			defer closePreparedWrapper(t, prepared)
+
+			count := func(h any) int {
+				var n int
+				require.NoError(t, prepared.QueryRow(c.args(h)...).Scan(&n))
+				return n
+			}
+			require.Equal(t, 0, count(c.empty))
+			if _, ok := c.empty.([]string); ok {
+				require.Equal(t, 1, count([]string{"a"}))
+				require.Equal(t, 2, count([]string{"a", "b"}))
+			} else {
+				require.Equal(t, 1, count([]any{"a"}))
+				require.Equal(t, 2, count([]any{"a", "b"}))
+			}
+			require.Equal(t, 0, count(c.empty))
+		})
+	}
 }

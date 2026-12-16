@@ -381,6 +381,12 @@ func (s *Stmt) bindCompositeValue(val driver.NamedValue, n int) (mapping.State, 
 	if err != nil {
 		return mapping.StateError, err
 	}
+	// A parameter DuckDB could not type when preparing takes the type of the
+	// value bound to it last. An empty slice binds as LIST(SQLNULL), and
+	// converting to that type would turn every later value's elements into NULL.
+	if containsSQLNull(lt) {
+		return s.tryBindComplexValue(val, n)
+	}
 
 	mappedVal, err := createValue(lt, val.Value)
 	if err != nil {
@@ -388,6 +394,38 @@ func (s *Stmt) bindCompositeValue(val driver.NamedValue, n int) (mapping.State, 
 	}
 	defer mapping.DestroyValue(&mappedVal)
 	return mapping.BindValue(*s.preparedStmt, mapping.IdxT(n+1), mappedVal), nil
+}
+
+// containsSQLNull reports whether lt is SQLNULL or nests it.
+func containsSQLNull(lt mapping.LogicalType) bool {
+	switch mapping.GetTypeId(lt) {
+	case TYPE_SQLNULL:
+		return true
+	case TYPE_LIST:
+		child := mapping.ListTypeChildType(lt)
+		defer mapping.DestroyLogicalType(&child)
+		return containsSQLNull(child)
+	case TYPE_ARRAY:
+		child := mapping.ArrayTypeChildType(lt)
+		defer mapping.DestroyLogicalType(&child)
+		return containsSQLNull(child)
+	case TYPE_MAP:
+		key := mapping.MapTypeKeyType(lt)
+		defer mapping.DestroyLogicalType(&key)
+		value := mapping.MapTypeValueType(lt)
+		defer mapping.DestroyLogicalType(&value)
+		return containsSQLNull(key) || containsSQLNull(value)
+	case TYPE_STRUCT:
+		for i := range mapping.StructTypeChildCount(lt) {
+			child := mapping.StructTypeChildType(lt, i)
+			found := containsSQLNull(child)
+			mapping.DestroyLogicalType(&child)
+			if found {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Stmt) tryBindComplexValue(val driver.NamedValue, n int) (mapping.State, error) {
