@@ -2387,44 +2387,27 @@ func TestReboundNestedParameterAfterEmptySlice(t *testing.T) {
 	defer closeDbWrapper(t, db)
 
 	cases := []struct {
-		name        string
-		first, then any
-		want        []any
+		name                string
+		first, then         any
+		wantFirst, wantThen []any
 	}{
-		{name: "list of empty lists", first: [][]any{{}}, then: [][]any{{"a"}}, want: []any{"a"}},
-		{name: "empty list of lists", first: [][]any{}, then: [][]any{{"a"}}, want: []any{"a"}},
-		{name: "array of nil", first: [1]any{nil}, then: [1]any{"a"}, want: []any{"a"}},
+		{name: "list of empty lists", first: [][]any{{}}, then: [][]any{{"a"}}, wantFirst: []any{[]any{}}, wantThen: []any{[]any{"a"}}},
+		{name: "empty list of lists", first: [][]any{}, then: [][]any{{"a"}}, wantFirst: []any{}, wantThen: []any{[]any{"a"}}},
+		{name: "array of nil", first: [1]any{nil}, then: [1]any{"a"}, wantFirst: []any{nil}, wantThen: []any{"a"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			query := `SELECT flatten([$h]) FROM (SELECT unnest($ids) AS x)`
-			if _, ok := c.first.([1]any); !ok {
-				query = `SELECT flatten($h) FROM (SELECT unnest($ids) AS x)`
-			}
-			prepared, err := db.PrepareContext(context.Background(), query)
+			prepared, err := db.PrepareContext(context.Background(), `SELECT $h`)
 			require.NoError(t, err)
 			defer closePreparedWrapper(t, prepared)
 
 			bind := func(h any) []any {
 				var res Composite[[]any]
-				require.NoError(t, prepared.QueryRow(sql.Named("ids", []any{"x"}), sql.Named("h", h)).Scan(&res))
+				require.NoError(t, prepared.QueryRow(sql.Named("h", h)).Scan(&res))
 				return res.Get()
 			}
-			bind(c.first)
-			require.Equal(t, c.want, flattenAll(bind(c.then)))
+			require.Equal(t, c.wantFirst, bind(c.first))
+			require.Equal(t, c.wantThen, bind(c.then))
 		})
 	}
-}
-
-// flattenAll flattens nested []any, so a list and an array compare alike.
-func flattenAll(v []any) []any {
-	var out []any
-	for _, x := range v {
-		if inner, ok := x.([]any); ok {
-			out = append(out, flattenAll(inner)...)
-			continue
-		}
-		out = append(out, x)
-	}
-	return out
 }
