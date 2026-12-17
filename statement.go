@@ -381,6 +381,12 @@ func (s *Stmt) bindCompositeValue(val driver.NamedValue, n int) (mapping.State, 
 	if err != nil {
 		return mapping.StateError, err
 	}
+	// A parameter DuckDB could not type when preparing takes the type of the
+	// value bound to it last. An empty slice binds as LIST(SQLNULL), and
+	// converting to that type would turn every later value's elements into NULL.
+	if containsSQLNull(lt) {
+		return s.tryBindComplexValue(val, n)
+	}
 
 	mappedVal, err := createValue(lt, val.Value)
 	if err != nil {
@@ -388,6 +394,24 @@ func (s *Stmt) bindCompositeValue(val driver.NamedValue, n int) (mapping.State, 
 	}
 	defer mapping.DestroyValue(&mappedVal)
 	return mapping.BindValue(*s.preparedStmt, mapping.IdxT(n+1), mappedVal), nil
+}
+
+// containsSQLNull reports whether lt is SQLNULL or a LIST or ARRAY of it, at
+// any depth: what an empty or all-nil slice binds as.
+func containsSQLNull(lt mapping.LogicalType) bool {
+	var child mapping.LogicalType
+	switch mapping.GetTypeId(lt) {
+	case TYPE_SQLNULL:
+		return true
+	case TYPE_LIST:
+		child = mapping.ListTypeChildType(lt)
+	case TYPE_ARRAY:
+		child = mapping.ArrayTypeChildType(lt)
+	default:
+		return false
+	}
+	defer mapping.DestroyLogicalType(&child)
+	return containsSQLNull(child)
 }
 
 func (s *Stmt) tryBindComplexValue(val driver.NamedValue, n int) (mapping.State, error) {
