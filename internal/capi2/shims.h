@@ -1,8 +1,18 @@
 #pragma once
 
-// Include duckdb_extension_v2.h before this header to dispatch these same bodies
-// through the host table. cgo calls real C functions, not function-pointer macros.
+// cgo calls real C functions, not function-pointer macros.
+#ifdef CAPI2_HOST_TABLE
+#include "include/duckdb_extension_v2.h"
+#ifndef _WIN32
+#pragma GCC visibility push(hidden)
+#endif
+DUCKDB_EXTENSION_EXTERN
+#ifndef _WIN32
+#pragma GCC visibility pop
+#endif
+#else
 #include "include/duckdb_v2.h"
+#endif
 
 #define CAPI2_STR(literal) {literal, sizeof(literal) - 1}
 
@@ -31,6 +41,9 @@ static inline DUCKDB_V2_ERROR capi2_connection_create(duckdb_v2_instance_handle 
 }
 static inline DUCKDB_V2_ERROR capi2_connection_destroy(duckdb_v2_connection_handle *conn) {
 	return duckdb_v2_connection_destroy(conn);
+}
+static inline DUCKDB_V2_ERROR capi2_interrupt(duckdb_v2_connection_handle conn, duckdb_v2_error_info_handle *err) {
+	return duckdb_v2_connection_interrupt(conn, err);
 }
 static inline DUCKDB_V2_ERROR capi2_parse(duckdb_v2_connection_handle conn, const char *sql, duckdb_v2_statement_iterator_handle *out, duckdb_v2_error_info_handle *err) {
 	return duckdb_v2_parse_sql(conn, sql, true, out, err);
@@ -79,4 +92,31 @@ static inline DUCKDB_V2_ERROR capi2_error_text(duckdb_v2_error_info_handle info,
 }
 static inline DUCKDB_V2_ERROR capi2_error_destroy(duckdb_v2_error_info_handle *info) {
 	return duckdb_v2_error_info_destroy(info);
+}
+static inline DUCKDB_V2_ERROR capi2_schema(duckdb_v2_result_handle result, duckdb_v2_schema_handle *out, duckdb_v2_error_info_handle *err) {
+	return duckdb_v2_result_get_schema(result, out, err);
+}
+static inline DUCKDB_V2_ERROR capi2_schema_count(duckdb_v2_schema_handle schema, idx_t *out, duckdb_v2_error_info_handle *err) {
+	return duckdb_v2_schema_get_count(schema, out, err);
+}
+static inline DUCKDB_V2_ERROR capi2_schema_field(duckdb_v2_schema_handle schema, idx_t index, duckdb_v2_identifier_t *name, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_logical_type_handle type;
+	return duckdb_v2_schema_get_field(schema, index, name, &type, err);
+}
+static inline DUCKDB_V2_ERROR capi2_schema_destroy(duckdb_v2_schema_handle *schema) {
+	return duckdb_v2_schema_destroy(schema);
+}
+static inline DUCKDB_V2_ERROR capi2_value_id(duckdb_v2_value_handle value, DUCKDB_V2_LOGICAL_TYPE_ID *id, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_logical_type_handle type;
+	DUCKDB_V2_ERROR code = duckdb_v2_value_get_logical_type(value, &type, err);
+	if (code != DUCKDB_V2_ERROR_NONE) return code;
+	code = duckdb_v2_logical_type_get_id(type, id, err);
+	DUCKDB_V2_ERROR cleanup = duckdb_v2_logical_type_destroy(&type);
+	return code != DUCKDB_V2_ERROR_NONE ? code : cleanup;
+}
+static inline DUCKDB_V2_ERROR capi2_value_null(duckdb_v2_value_handle value, bool *out, duckdb_v2_error_info_handle *err) {
+	return duckdb_v2_value_is_null(value, out, err);
+}
+static inline DUCKDB_V2_ERROR capi2_value_text(duckdb_v2_value_handle value, duckdb_v2_str *out, duckdb_v2_error_info_handle *err) {
+	return duckdb_v2_value_get_varchar(value, out, err);
 }

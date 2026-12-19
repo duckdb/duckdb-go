@@ -6,6 +6,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/duckdb/duckdb-go/v2/internal/interrupt"
 	"github.com/duckdb/duckdb-go/v2/mapping"
 )
 
@@ -122,23 +123,8 @@ func runWithCtxInterrupt(ctx context.Context, conn mapping.Connection, fn func(c
 	scope := &interruptScope{conn: conn.Ptr}
 	ctx = context.WithValue(ctx, interruptScopeKey{}, scope)
 
-	bgDoneCh := make(chan struct{})
-	done := make(chan struct{})
-
-	go interrupterRoutine(ctx, conn, done, bgDoneCh)
-
-	var once sync.Once
-	scope.stop = func() {
-		once.Do(func() {
-			close(done)
-
-			// Wait for interrupter goroutine to finish
-			// Sometimes the go-routine is not scheduled immediately.
-			// By the time it is scheduled, another query might be running on this connection.
-			// If we don't wait for the go-routine to finish, it can cancel that new query.
-			<-bgDoneCh
-		})
-	}
+	// Stopping waits for the interrupter, which could otherwise interrupt the next query.
+	scope.stop = sync.OnceFunc(interrupt.Start(ctx, interruptInterval, func() { mapping.Interrupt(conn) }))
 
 	// Stop the interrupter in a deferred call, so that it also stops if fn panics.
 	// Callers may recover the panic and keep using the connection. A leftover
@@ -179,34 +165,4 @@ func keepCtxInterrupt(ctx context.Context, conn mapping.Connection) func() {
 	}
 	scope.kept = true
 	return scope.stop
-}
-
-func interrupterRoutine(ctx context.Context, conn mapping.Connection, done <-chan struct{}, bgDoneCh chan<- struct{}) {
-	defer close(bgDoneCh)
-
-	select {
-	case <-ctx.Done():
-	case <-done:
-		// finished before cancellation
-		return
-	}
-
-	// Re-assert interruption until the wrapped function finishes.
-	ticker := time.NewTicker(interruptInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-done:
-			return
-		default:
-			mapping.Interrupt(conn)
-		}
-
-		select {
-		case <-done:
-			return
-		case <-ticker.C:
-		}
-	}
 }
