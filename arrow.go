@@ -94,8 +94,8 @@ func NewArrowFromConn(driverConn driver.Conn) (*Arrow, error) {
 	return &Arrow{conn: conn}, nil
 }
 
-// QueryContext prepares statements, executes them, and returns an Apache Arrow array.RecordReader as a result of the last
-// executed statement. Arguments are bound to the last statement.
+// QueryContext executes the query and returns an Apache Arrow array.RecordReader
+// for the last statement. Arguments are bound to the last statement.
 //
 // Under WithStreamingResults, the reader fetches from the connection until it is released.
 // If the connection comes from sql.Conn.Raw, use and release the reader before the callback
@@ -180,7 +180,8 @@ func recordReaderFromRows(ctx context.Context, from driver.Rows) (array.RecordRe
 	if !ok {
 		return nil, fmt.Errorf("not a duckdb rows")
 	}
-	if rr.stmt == nil || rr.stmt.closed || rr.stmt.conn == nil || rr.stmt.conn.closed {
+	// Direct queries return a materialized result without a prepared statement.
+	if rr.stmt != nil && (rr.stmt.closed || rr.stmt.conn == nil || rr.stmt.conn.closed) {
 		return nil, errClosedCon
 	}
 	if rr.rowCount != 0 {
