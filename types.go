@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/big"
 	"reflect"
 	"slices"
@@ -869,6 +870,12 @@ func castToTime(val any) (time.Time, error) {
 	return ti, nil
 }
 
+// DuckDB reserves -MaxInt64 and MaxInt64 for negative and positive infinity.
+var (
+	minTimestampNS = time.Unix(0, -math.MaxInt64+1).UTC()
+	maxTimestampNS = time.Unix(0, math.MaxInt64-1).UTC()
+)
+
 func getTSTicks(t Type, val any) (int64, error) {
 	ti, err := castToTime(val)
 	if err != nil {
@@ -890,9 +897,11 @@ func getTSTicks(t Type, val any) (int64, error) {
 		return ti.UnixMicro(), nil
 	}
 
-	// TYPE_TIMESTAMP_NS:
-	if year < 1678 || year > 2262 {
-		return 0, conversionError(year, -290307, 294246)
+	// Check the instant before UnixNano can wrap. Both boundary years are partial.
+	if ti.Before(minTimestampNS) || ti.After(maxTimestampNS) {
+		return 0, fmt.Errorf("%s: cannot convert %s, minimum: %s, maximum: %s",
+			convertErrMsg, ti.UTC().Format(time.RFC3339Nano),
+			minTimestampNS.Format(time.RFC3339Nano), maxTimestampNS.Format(time.RFC3339Nano))
 	}
 	return ti.UnixNano(), nil
 }
