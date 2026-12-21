@@ -872,7 +872,7 @@ func castToTime(val any) (time.Time, error) {
 
 // DuckDB reserves -MaxInt64 and MaxInt64 for negative and positive infinity.
 var (
-	minTimestampNS = time.Unix(0, -math.MaxInt64+1).UTC()
+	minTimestampNS = time.Unix(0, math.MinInt64).UTC()
 	maxTimestampNS = time.Unix(0, math.MaxInt64-1).UTC()
 )
 
@@ -903,7 +903,12 @@ func getTSTicks(t Type, val any) (int64, error) {
 			convertErrMsg, ti.UTC().Format(time.RFC3339Nano),
 			minTimestampNS.Format(time.RFC3339Nano), maxTimestampNS.Format(time.RFC3339Nano))
 	}
-	return ti.UnixNano(), nil
+	ticks := ti.UnixNano()
+	if ticks == -math.MaxInt64 {
+		return 0, fmt.Errorf("%s: cannot convert %s, reserved for negative infinity",
+			convertErrMsg, ti.UTC().Format(time.RFC3339Nano))
+	}
+	return ticks, nil
 }
 
 func inferTimestamp(t Type, val any) (mapping.Timestamp, error) {

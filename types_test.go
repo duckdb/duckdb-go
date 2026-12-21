@@ -2315,11 +2315,12 @@ func TestTimestampNSRange(t *testing.T) {
 		value time.Time
 		valid bool
 	}{
-		{"minimum", time.Unix(0, -math.MaxInt64+1), true},
+		{"minimum", time.Unix(0, math.MinInt64), true},
+		{"after negative infinity", time.Unix(0, -math.MaxInt64+1), true},
 		{"maximum", time.Unix(0, math.MaxInt64-1), true},
 		{"negative infinity", time.Unix(0, -math.MaxInt64), false},
 		{"positive infinity", time.Unix(0, math.MaxInt64), false},
-		{"before minimum", time.Date(1677, 9, 20, 0, 0, 0, 0, time.UTC), false},
+		{"before minimum", time.Unix(0, math.MinInt64).Add(-time.Nanosecond), false},
 		{"after maximum", time.Date(2262, 4, 12, 0, 0, 0, 0, time.UTC), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
