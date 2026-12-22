@@ -2309,6 +2309,44 @@ func testTemporalWritePaths(t *testing.T, conn *sql.Conn, a *Appender, value tim
 	}
 }
 
+func TestTimestampNSRange(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value time.Time
+		valid bool
+	}{
+		{"minimum", time.Unix(0, math.MinInt64), true},
+		{"after negative infinity", time.Unix(0, -math.MaxInt64+1), true},
+		{"maximum", time.Unix(0, math.MaxInt64-1), true},
+		{"negative infinity", time.Unix(0, -math.MaxInt64), false},
+		{"positive infinity", time.Unix(0, math.MaxInt64), false},
+		{"before minimum", time.Unix(0, math.MinInt64).Add(-time.Nanosecond), false},
+		{"after maximum", time.Date(2262, 4, 12, 0, 0, 0, 0, time.UTC), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, db, driverConn, a := prepareAppender(t, appenderTypeDefault,
+				`CREATE TABLE test (ts TIMESTAMP_NS, tz TIMESTAMPTZ_NS)`)
+			defer cleanupAppender(t, c, db, driverConn, a)
+			ctx := context.Background()
+			conn := openConnWrapper(t, db, ctx)
+			defer closeConnWrapper(t, conn)
+
+			columns := []Type{TYPE_TIMESTAMP_NS, TYPE_TIMESTAMP_TZ_NS}
+			testTemporalWritePaths(t, conn, a, tc.value, columns, func(t *testing.T, err error) {
+				if !tc.valid {
+					require.ErrorContains(t, err, "cannot convert")
+					return
+				}
+				require.NoError(t, err)
+				var ts, tz time.Time
+				require.NoError(t, conn.QueryRowContext(ctx, `SELECT ts, tz FROM test`).Scan(&ts, &tz))
+				require.Equal(t, tc.value.UTC(), ts)
+				require.Equal(t, tc.value.UTC(), tz)
+			})
+		})
+	}
+}
+
 func TestDateRange(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
