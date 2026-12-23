@@ -71,6 +71,45 @@ func TestBindArgumentMatching(t *testing.T) {
 	}
 }
 
+func TestFailedRebindInvalidatesBoundStatement(t *testing.T) {
+	ctx := context.Background()
+	db := openDbWrapper(t, ``)
+	defer closeDbWrapper(t, db)
+	createTable(t, db, `CREATE TABLE pairs (a INTEGER, b INTEGER)`)
+
+	conn := openConnWrapper(t, db, ctx)
+	defer closeConnWrapper(t, conn)
+	err := conn.Raw(func(driverConn any) error {
+		prepared, err := driverConn.(*Conn).PrepareContext(ctx, `INSERT INTO pairs VALUES ($first, $second)`)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, prepared.Close()) }()
+		stmt := prepared.(*Stmt)
+
+		args := []driver.NamedValue{{Name: "first", Value: 1}, {Name: "second", Value: 2}}
+		require.NoError(t, stmt.BindWithCtx(ctx, args))
+
+		// The first parameter is replaced before the missing second parameter is detected.
+		args[0].Value = 3
+		args[1].Name = "missing"
+		require.ErrorIs(t, stmt.BindWithCtx(ctx, args), errCouldNotBind)
+		_, err = stmt.ExecBound(ctx)
+		require.ErrorIs(t, err, errNotBound)
+		_, err = stmt.QueryBound(ctx)
+		require.ErrorIs(t, err, errNotBound)
+
+		args[1] = driver.NamedValue{Name: "second", Value: 4}
+		require.NoError(t, stmt.BindWithCtx(ctx, args))
+		_, err = stmt.ExecBound(ctx)
+		return err
+	})
+	require.NoError(t, err)
+
+	var a, b int
+	require.NoError(t, conn.QueryRowContext(ctx, `SELECT a, b FROM pairs`).Scan(&a, &b))
+	require.Equal(t, 3, a)
+	require.Equal(t, 4, b)
+}
+
 func TestPrepareQuery(t *testing.T) {
 	db := openDbWrapper(t, ``)
 	defer closeDbWrapper(t, db)
