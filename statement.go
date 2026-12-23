@@ -627,6 +627,10 @@ func (s *Stmt) bind(args []driver.NamedValue) error {
 		}
 	}
 
+	// Binding updates the prepared statement one parameter at a time. A failed rebind
+	// must not leave a mix of old and new values available to ExecBound or QueryBound.
+	s.bound = false
+
 	// relaxed length check allow for unused parameters.
 	for i := range s.NumInput() {
 		name := mapping.ParameterName(*s.preparedStmt, mapping.IdxT(i+1))
