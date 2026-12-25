@@ -114,7 +114,14 @@ func (a *Arrow) QueryContext(ctx context.Context, query string, args ...any) (ar
 		return nil, err
 	}
 
-	return recordReaderFromRows(ctx, r)
+	reader, err := recordReaderFromRows(ctx, r)
+	if err != nil {
+		if r != nil {
+			return nil, errors.Join(err, r.Close())
+		}
+		return nil, err
+	}
+	return reader, nil
 }
 
 var errArrowScan = errors.New("could not register arrow view due to arrow scan API failure")
