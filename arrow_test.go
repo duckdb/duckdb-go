@@ -303,6 +303,46 @@ func TestArrow(t *testing.T) {
 	})
 }
 
+// A query whose result cannot be converted to an Arrow schema must close its rows, so that
+// the result, prepared statement, and streaming query scope do not remain on the connection.
+func TestArrowQueryContextErrorClosesRows(t *testing.T) {
+	// DuckDB's internal TYPE has no Arrow representation, so schema conversion fails.
+	const unsupportedQuery = `SELECT CAST(NULL AS TYPE)`
+
+	for _, tc := range []struct {
+		name      string
+		streaming bool
+	}{
+		{name: "materialized result"},
+		{name: "streaming result", streaming: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newConnectorWrapper(t, ``, nil)
+			defer closeConnectorWrapper(t, c)
+			innerConn := openDriverConnWrapper(t, c)
+			defer closeDriverConnWrapper(t, &innerConn)
+
+			ar, err := NewArrowFromConn(innerConn)
+			require.NoError(t, err)
+
+			ctx := t.Context()
+			if tc.streaming {
+				ctx = WithStreamingResults(ctx)
+			}
+			_, err = ar.QueryContext(ctx, unsupportedQuery)
+			require.ErrorContains(t, err, "failed to create arrow schema")
+
+			// Reusing the connection must not report an open result.
+			rdr, err := ar.QueryContext(t.Context(), `SELECT 42::BIGINT`)
+			require.NoError(t, err)
+			defer rdr.Release()
+			require.True(t, rdr.Next())
+			require.Equal(t, int64(42), rdr.RecordBatch().Column(0).(*array.Int64).Value(0))
+			require.NoError(t, rdr.Err())
+		})
+	}
+}
+
 func TestArrowClosedConn(t *testing.T) {
 	db := openDbWrapper(t, ``)
 	defer closeDbWrapper(t, db)
