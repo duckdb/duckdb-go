@@ -33,6 +33,8 @@ if [[ $PLATFORM == windows-arm64 ]]; then
   NATIVE_DIR=$(eval "$native_env"; printf '%s' "$NATIVE_DIR")
   ./scripts/check-capi2-native.sh static "$NATIVE_DIR"
   registration_control
+  export CAPI2_TEST_HOST_LINK_MODE=static
+  export CAPI2_TEST_HOST_LDFLAGS=""
   go test -tags="${TAGS:+$TAGS,}duckdb_use_static_lib" "$@"
   exit
 fi
@@ -58,4 +60,6 @@ read -r -a COMPILER_FLAGS <<<"$(go env GOGCCFLAGS) $(go env CGO_CPPFLAGS) $(go e
 
 LINK_ARG="-ldflags=-extldflags '$LIB_DIR/static_extension_loader.o $LINK_FLAGS'"
 registration_control "$LINK_ARG"
+export CAPI2_TEST_HOST_LINK_MODE=static
+export CAPI2_TEST_HOST_LDFLAGS="$LIB_DIR/static_extension_loader.o $LINK_FLAGS"
 go test -tags="${TAGS:+$TAGS,}duckdb_use_static_lib" "$LINK_ARG" "$@"

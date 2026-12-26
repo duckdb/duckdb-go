@@ -1,6 +1,6 @@
 //go:build duckdb_use_lib
 
-package capi2
+package embedded
 
 /*
 #cgo LDFLAGS: -lduckdb
