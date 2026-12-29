@@ -93,12 +93,18 @@ func TestConnCloseAllocationBalance(t *testing.T) {
 		conn := openDriverConnWrapper(t, c).(*Conn)
 		before := preparedStmtCount()
 
-		rows, err := conn.QueryContext(ctx, `SELECT range AS i FROM range(3)`, nil)
+		direct, err := conn.QueryContext(ctx, `SELECT range AS i FROM range(3)`, nil)
+		require.NoError(t, err)
+		require.Equal(t, before, preparedStmtCount())
+
+		args := []driver.NamedValue{{Ordinal: 1, Value: int64(3)}}
+		rows, err := conn.QueryContext(ctx, `SELECT range AS i FROM range(?)`, args)
 		require.NoError(t, err)
 		require.Equal(t, before+1, preparedStmtCount())
 
 		require.NoError(t, conn.Close())
 		require.Equal(t, before, preparedStmtCount())
+		require.NoError(t, direct.Close())
 		require.NoError(t, rows.Close())
 		require.Equal(t, before, preparedStmtCount())
 	})

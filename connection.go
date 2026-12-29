@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math/big"
 	"reflect"
+	"strings"
 	"sync"
 
 	"github.com/duckdb/duckdb-go/v2/mapping"
@@ -95,11 +96,60 @@ func (conn *Conn) CheckNamedValue(nv *driver.NamedValue) error {
 	return driver.ErrSkip
 }
 
+// Preparing a file scan can bind it twice, e.g. sniffing a CSV both at prepare
+// and at execution. Only bypass preparation for an unambiguous single statement.
+// Require an initial letter to leave empty or comment-only input to extractStmts.
+// A possible separator or parameter, even inside a literal, also falls back to
+// the prepared path. DuckDB always receives the original SQL.
+func canQueryDirect(query string, args []driver.NamedValue) bool {
+	if len(args) != 0 {
+		return false
+	}
+	q := strings.TrimSuffix(strings.TrimSpace(query), ";")
+	if q == "" {
+		return false
+	}
+	first := q[0]
+	return (first >= 'A' && first <= 'Z' || first >= 'a' && first <= 'z') && !strings.ContainsAny(q, ";?$")
+}
+
+// queryDirect returns a materialized result owned by the caller.
+func (conn *Conn) queryDirect(ctx context.Context, query string) (*mapping.Result, error) {
+	if conn.closed {
+		return nil, errClosedCon
+	}
+	var res mapping.Result
+	err := runWithCtxInterrupt(ctx, conn.conn, func(ctx context.Context) error {
+		if mapping.Query(conn.conn, query, &res) == mapping.StateError {
+			dbErr := getDuckDBError(mapping.ResultError(&res))
+			mapping.DestroyResult(&res)
+			if ctx.Err() != nil {
+				return errors.Join(ctx.Err(), dbErr)
+			}
+			return dbErr
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
 // ExecContext executes a query that doesn't return rows, such as an INSERT or UPDATE.
 // It implements the driver.ExecerContext interface.
 func (conn *Conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	cleanupCtx := conn.setContext(ctx)
 	defer cleanupCtx()
+
+	if canQueryDirect(query, args) {
+		res, err := conn.queryDirect(ctx, query)
+		if err != nil {
+			return nil, err
+		}
+		defer mapping.DestroyResult(res)
+		return &result{int64(mapping.RowsChanged(res))}, nil
+	}
 
 	prepared, err := conn.prepareStmts(ctx, query)
 	if err != nil {
@@ -127,6 +177,14 @@ func (conn *Conn) QueryContext(ctx context.Context, query string, args []driver.
 	// Store the caller's context for UDFs before linking the transaction's context to it.
 	cleanupCtx := conn.setContext(ctx)
 	defer cleanupCtx()
+
+	if !streamingResults(ctx) && canQueryDirect(query, args) {
+		res, err := conn.queryDirect(ctx, query)
+		if err != nil {
+			return nil, err
+		}
+		return newRowsWithStmt(*res, nil), nil
+	}
 
 	// Link the transaction's context before the interrupter starts, so that it watches both.
 	ctx, releaseTxCancel := conn.withTxCancel(ctx)

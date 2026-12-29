@@ -13,9 +13,9 @@ import (
 
 // rows is a helper struct for scanning a duckdb result.
 type rows struct {
-	// stmt is a pointer to the stmt of which we are scanning the result.
+	// stmt is nil for a result returned directly by duckdb_query.
 	stmt *Stmt
-	// res is the result of stmt.
+	// res is owned by the rows until Close.
 	res mapping.Result
 	// chunk holds the currently active data chunk.
 	chunk DataChunk

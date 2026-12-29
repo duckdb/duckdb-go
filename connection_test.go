@@ -5,6 +5,9 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -13,6 +16,74 @@ import (
 
 	"github.com/duckdb/duckdb-go/v2/mapping"
 )
+
+func TestSingleStatementBindsCSVOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "input.csv")
+	require.NoError(t, os.WriteFile(path, []byte("n\n10\n20\n"), 0o600))
+
+	// Use a replacement scan to count binds of a CSV without relying on timings.
+	c := newConnectorWrapper(t, ``, nil)
+	defer closeConnectorWrapper(t, c)
+	binds := 0
+	RegisterReplacementScan(c, func(string) (string, []any, error) {
+		binds++
+		return "read_csv", []any{path}, nil
+	})
+	db := sql.OpenDB(c)
+	defer closeDbWrapper(t, db)
+
+	var sum int
+	require.NoError(t, db.QueryRow("SELECT sum(n) FROM input;").Scan(&sum))
+	require.Equal(t, 30, sum)
+	assert.Equal(t, 1, binds)
+
+	binds = 0
+	res, err := db.Exec("CREATE TABLE imported AS SELECT * FROM input")
+	require.NoError(t, err)
+	count, err := res.RowsAffected()
+	require.NoError(t, err)
+	require.Equal(t, int64(2), count)
+	assert.Equal(t, 1, binds)
+}
+
+func BenchmarkSingleStatement(b *testing.B) {
+	db := openDbWrapper(b, ``)
+	defer closeDbWrapper(b, db)
+	path := strings.ReplaceAll(filepath.Join(b.TempDir(), "input.csv"), "'", "''")
+	_, err := db.Exec(`COPY (SELECT i, 'k' || (i % 100) AS k FROM range(100000) t(i)) TO '` + path + `' (FORMAT CSV, HEADER)`)
+	require.NoError(b, err)
+	for _, tc := range []struct{ name, query string }{
+		{"Select", "SELECT 1"},
+		{"CSVSchema", "SELECT * FROM read_csv('" + path + "') LIMIT 0"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			for b.Loop() {
+				rows, err := db.Query(tc.query)
+				require.NoError(b, err)
+				require.NoError(b, rows.Close())
+			}
+		})
+	}
+}
+
+func TestDirectQueryFallback(t *testing.T) {
+	db := openDbWrapper(t, ``)
+	defer closeDbWrapper(t, db)
+
+	for _, query := range []string{"-- SELECT 1", "/* empty */", " ; "} {
+		_, err := db.Exec(query)
+		require.ErrorIs(t, err, errEmptyQuery)
+	}
+	for _, query := range []string{"SELECT ?", "SELECT $name;"} {
+		_, err := db.Exec(query)
+		require.ErrorContains(t, err, "incorrect argument count")
+	}
+
+	// A batch still returns the last result and runs the earlier statements once.
+	var value int
+	require.NoError(t, db.QueryRow("CREATE TABLE nums AS SELECT 42 AS n; SELECT n FROM nums;").Scan(&value))
+	require.Equal(t, 42, value)
+}
 
 func TestTransactions(t *testing.T) {
 	db := openDbWrapper(t, ``)
@@ -372,6 +443,10 @@ func TestConnCloseStmtBookkeeping(t *testing.T) {
 	require.NoError(t, err)
 	rows, err := conn.QueryContext(context.Background(), `SELECT 5`, nil)
 	require.NoError(t, err)
+	require.Len(t, conn.stmts, 2)
+	require.NoError(t, rows.Close())
+	rows, err = conn.QueryContext(context.Background(), `SELECT ?`, []driver.NamedValue{{Ordinal: 1, Value: int64(5)}})
+	require.NoError(t, err)
 	require.Len(t, conn.stmts, 3)
 	require.NoError(t, rows.Close())
 	require.Len(t, conn.stmts, 2)
@@ -387,7 +462,7 @@ func TestConnCloseStmtBookkeeping(t *testing.T) {
 	require.True(t, open.(*Stmt).closedByConn)
 }
 
-// TestConnCloseWithActiveRows closes a connection while the rows of one of its statements are still open.
+// Materialized results remain readable after their connection closes.
 func TestConnCloseWithActiveRows(t *testing.T) {
 	c := newConnectorWrapper(t, ``, nil)
 	defer closeConnectorWrapper(t, c)
@@ -395,15 +470,19 @@ func TestConnCloseWithActiveRows(t *testing.T) {
 	driverConn := openDriverConnWrapper(t, c)
 	conn := driverConn.(*Conn)
 
-	rows, err := conn.QueryContext(context.Background(), `SELECT range AS i FROM range(3)`, nil)
+	direct, err := conn.QueryContext(t.Context(), `SELECT range AS i FROM range(3)`, nil)
+	require.NoError(t, err)
+	args := []driver.NamedValue{{Ordinal: 1, Value: int64(3)}}
+	prepared, err := conn.QueryContext(t.Context(), `SELECT range AS i FROM range(?)`, args)
 	require.NoError(t, err)
 	require.NoError(t, conn.Close())
 
-	// The result is still readable, and closing the rows (and with them the statement) is safe.
-	dest := make([]driver.Value, 1)
-	require.NoError(t, rows.Next(dest))
-	require.Equal(t, int64(0), dest[0])
-	require.NoError(t, rows.Close())
+	for _, rows := range []driver.Rows{direct, prepared} {
+		dest := make([]driver.Value, 1)
+		require.NoError(t, rows.Next(dest))
+		require.Equal(t, int64(0), dest[0])
+		require.NoError(t, rows.Close())
+	}
 }
 
 // TestConnCloseConcurrentStmtClose closes statements and their connection concurrently.
