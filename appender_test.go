@@ -12,7 +12,6 @@ import (
 	"math/rand"
 	"os"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 	_ "time/tzdata"
@@ -2070,53 +2069,18 @@ func TestAppenderInterrupt(t *testing.T) {
 			// Insert a row.
 			require.NoError(t, a.AppendRow(0))
 
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			timer := time.AfterFunc(100*time.Millisecond, cancel)
+			defer timer.Stop()
+			// Run appender operations on the test goroutine so they finish before
+			// the deferred connection cleanup, including Close after Clear.
 			if i == 0 {
-				// Long-running flush.
-				ctx, cancel := context.WithCancel(context.Background())
-				var wg sync.WaitGroup
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					err = a.FlushWithCancel(ctx)
-					require.ErrorContains(t, err, "Interrupted!")
-				}()
-
-				// Interrupt it.
-				time.Sleep(100 * time.Millisecond)
-				go func() {
-					cancel()
-				}()
-				wg.Wait()
-
-				err = a.Clear()
-				require.NoError(t, err)
-				go func() {
-					err = a.CloseWithCancel(ctx)
-					require.NoError(t, err)
-				}()
-
-				// Interrupt it.
-				time.Sleep(100 * time.Millisecond)
-				go func() {
-					cancel()
-				}()
+				require.ErrorContains(t, a.FlushWithCancel(ctx), "Interrupted!")
+				require.NoError(t, a.Clear())
+				require.NoError(t, a.CloseWithCancel(ctx))
 			} else {
-				// Long-running close.
-				ctx, cancel := context.WithCancel(context.Background())
-				var wg sync.WaitGroup
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					err = a.CloseWithCancel(ctx)
-					require.ErrorContains(t, err, "Interrupted!")
-				}()
-
-				// Interrupt it.
-				time.Sleep(100 * time.Millisecond)
-				go func() {
-					cancel()
-				}()
-				wg.Wait()
+				require.ErrorContains(t, a.CloseWithCancel(ctx), "Interrupted!")
 			}
 		}()
 	}
