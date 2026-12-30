@@ -421,8 +421,45 @@ func TestSetChunkValueNilSetsNull(t *testing.T) {
 			got, err := chunk.GetValue(0, 0)
 			require.NoError(t, err)
 			require.Nil(t, got)
+
+			require.NoError(t, chunk.SetValue(0, 0, tc.value))
+			got, err = chunk.GetValue(0, 0)
+			require.NoError(t, err)
+			require.Equal(t, tc.value, got)
 		})
 	}
+}
+
+func TestSetChunkValueReplaceNull(t *testing.T) {
+	chunk := newTypeTestChunk(t, TYPE_INTEGER)
+	require.NoError(t, chunk.SetValue(0, 0, nil))
+	require.Error(t, chunk.SetValue(0, 0, "invalid"))
+	got, err := chunk.GetValue(0, 0)
+	require.NoError(t, err)
+	require.Nil(t, got)
+
+	require.NoError(t, SetChunkValue(chunk, 0, 0, int32(42)))
+	got, err = chunk.GetValue(0, 0)
+	require.NoError(t, err)
+	require.Equal(t, int32(42), got)
+}
+
+func TestSetChunkValueReplaceNullArrayElement(t *testing.T) {
+	info, err := NewArrayInfo(mustTypeInfo(t, TYPE_INTEGER), 2)
+	require.NoError(t, err)
+	chunk := newTestChunk(t, info.logicalType())
+	require.NoError(t, chunk.SetValue(0, 0, []any{nil, int32(2)}))
+	want := []any{int32(1), nil}
+	require.NoError(t, chunk.SetValue(0, 0, want))
+	got, err := chunk.GetValue(0, 0)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+
+	// A failed second element must not expose the partially written array.
+	require.Error(t, chunk.SetValue(0, 0, []any{int32(3), "invalid"}))
+	got, err = chunk.GetValue(0, 0)
+	require.NoError(t, err)
+	require.Nil(t, got)
 }
 
 // TestSetChunkValueTypedNilSetsNull covers the typed-nil pointers the write API
