@@ -80,7 +80,7 @@ func setPrimitive[T any](vec *vector, rowIdx mapping.IdxT, v T) {
 
 // setIntegerInput checks integer destinations before writing the vector.
 // A round trip alone misses sign changes such as int64(-1) to uint64.
-func setIntegerInput[T numericType, S numericType](vec *vector, rowIdx mapping.IdxT, v S) error {
+func setIntegerInput[T, S numericType](vec *vector, rowIdx mapping.IdxT, v S) error {
 	converted := T(v)
 	switch any(converted).(type) {
 	case float32, float64:
