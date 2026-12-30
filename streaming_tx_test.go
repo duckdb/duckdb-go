@@ -136,7 +136,7 @@ func TestStreamingResultsTxCancelInterrupts(t *testing.T) {
 		require.False(t, rows.Next())
 		require.ErrorIs(t, rows.Err(), context.Canceled)
 		require.Less(t, time.Since(start), 10*time.Second)
-		require.ErrorIs(t, tx.Commit(), sql.ErrTxDone)
+		requireRolledBack(t, db, tx)
 	})
 
 	t.Run("close-time drain", func(t *testing.T) {
@@ -155,7 +155,7 @@ func TestStreamingResultsTxCancelInterrupts(t *testing.T) {
 		start := time.Now()
 		require.ErrorIs(t, rows.Close(), context.Canceled)
 		require.Less(t, time.Since(start), 10*time.Second)
-		require.ErrorIs(t, tx.Commit(), sql.ErrTxDone)
+		requireRolledBack(t, db, tx)
 	})
 
 	t.Run("driver", func(t *testing.T) {
@@ -197,6 +197,17 @@ func TestStreamingResultsTxCancelInterrupts(t *testing.T) {
 			}))
 		}
 	})
+}
+
+// requireRolledBack waits until database/sql has rolled back tx after its context was
+// canceled, then checks that tx is done. tx must hold the only connection of db: a query on
+// db can then run only once that rollback has released it.
+func requireRolledBack(t *testing.T, db *sql.DB, tx *sql.Tx) {
+	t.Helper()
+	require.LessOrEqual(t, db.Stats().OpenConnections, 1, "tx must hold the only connection")
+	db.SetMaxOpenConns(1)
+	require.NoError(t, db.QueryRow(`SELECT 1`).Scan(new(int)))
+	require.ErrorIs(t, tx.Commit(), sql.ErrTxDone)
 }
 
 // Canceling while Close runs the rest of a streaming query abandons its writes,
