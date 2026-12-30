@@ -991,8 +991,14 @@ func inferTimeTZ(val any) (mapping.TimeTZ, error) {
 		return mapping.TimeTZ{}, err
 	}
 
-	// Preserve the UTC offset from the input time.
+	// DuckDB packs the time and offset together. An offset above the
+	// maximum can overwrite the time bits in CreateTimeTZ.
+	const maxOffset = 16*60*60 - 1 // dtime_tz_t::MAX_OFFSET, in seconds
 	_, offset := ti.Zone()
+	if offset < -maxOffset || offset > maxOffset {
+		return mapping.TimeTZ{}, fmt.Errorf("%s: cannot convert TIMETZ offset %d seconds, minimum: %d, maximum: %d",
+			convertErrMsg, offset, -maxOffset, maxOffset)
+	}
 	return mapping.CreateTimeTZ(wallClockMicros(ti), int32(offset)), nil
 }
 
