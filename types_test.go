@@ -2309,6 +2309,66 @@ func testTemporalWritePaths(t *testing.T, conn *sql.Conn, a *Appender, value tim
 	}
 }
 
+func TestTimestampSubsecondRange(t *testing.T) {
+	db := openDbWrapper(t, "")
+	defer closeDbWrapper(t, db)
+
+	for _, unit := range []struct {
+		typ       Type
+		fromTicks func(int64) time.Time
+		step      time.Duration
+	}{
+		{TYPE_TIMESTAMP, time.UnixMicro, time.Microsecond},
+		{TYPE_TIMESTAMP_TZ, time.UnixMicro, time.Microsecond},
+		{TYPE_TIMESTAMP_MS, time.UnixMilli, time.Millisecond},
+	} {
+		name := typeToStringMap[unit.typ]
+		_, err := db.Exec("CREATE OR REPLACE TABLE test (ts " + name + ")")
+		require.NoError(t, err)
+		minimum := unit.fromTicks(math.MinInt64).UTC()
+		maximum := unit.fromTicks(math.MaxInt64 - 1).UTC()
+		for _, tc := range []struct {
+			value time.Time
+			valid bool
+		}{
+			{minimum.Add(-time.Nanosecond), false},
+			{minimum, true},
+			{minimum.Add(unit.step), false}, // Negative infinity.
+			{minimum.Add(2 * unit.step), true},
+			{maximum.Add(unit.step - time.Nanosecond), true},
+			{maximum.Add(unit.step), false}, // Positive infinity.
+			{maximum.Add(2 * unit.step), false},
+		} {
+			t.Run(fmt.Sprintf("%s/%v", name, tc.value), func(t *testing.T) {
+				_, err := db.Exec("INSERT INTO test VALUES (?)", Typed(tc.value, unit.typ))
+				if !tc.valid {
+					require.ErrorContains(t, err, "cannot convert")
+					return
+				}
+				require.NoError(t, err)
+				var got time.Time
+				require.NoError(t, db.QueryRow("SELECT ts FROM test").Scan(&got))
+				require.Equal(t, tc.value.Truncate(unit.step), got)
+				_, err = db.Exec("DELETE FROM test")
+				require.NoError(t, err)
+			})
+		}
+	}
+}
+
+func TestTimestampMSOverflow(t *testing.T) {
+	c, db, driverConn, a := prepareAppender(t, appenderTypeDefault, "CREATE TABLE test (ts TIMESTAMP_MS)")
+	defer cleanupAppender(t, c, db, driverConn, a)
+	conn := openConnWrapper(t, db, context.Background())
+	defer closeConnWrapper(t, conn)
+
+	// 2^64 milliseconds after the epoch would wrap back to 1970.
+	value := time.Unix(18_446_744_073_709_551, 616_000_000)
+	testTemporalWritePaths(t, conn, a, value, []Type{TYPE_TIMESTAMP_MS}, func(t *testing.T, err error) {
+		require.ErrorContains(t, err, "cannot convert")
+	})
+}
+
 func TestTimestampNSRange(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
