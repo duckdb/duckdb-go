@@ -61,7 +61,12 @@ func TestRunWithCtxInterrupt_Cancel_RepeatsUntilDone(t *testing.T) {
 	patchVar(t, &interruptInterval, 100*time.Millisecond)
 
 	var count atomic.Int64
-	patchVar(t, &mapping.Interrupt, func(_ mapping.Connection) { count.Add(1) })
+	repeated := make(chan struct{})
+	patchVar(t, &mapping.Interrupt, func(_ mapping.Connection) {
+		if count.Add(1) == 3 {
+			close(repeated)
+		}
+	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -86,25 +91,14 @@ func TestRunWithCtxInterrupt_Cancel_RepeatsUntilDone(t *testing.T) {
 	<-started
 	cancel()
 
-	testTookTooLong := false
-	// Wait until at least a few interrupts have been observed.
-	deadline := time.Now().Add(interruptInterval * 5)
-	for count.Load() < 3 && time.Now().Before(deadline) {
-		time.Sleep(1 * time.Millisecond)
-		// break if the test takes too long before we have enough interrupts
-		if time.Now().After(deadline.Add(1 * time.Second)) {
-			testTookTooLong = true
-			break
-		}
-	}
-	require.GreaterOrEqual(t, count.Load(), int64(1), "Interrupt should be called after cancellation")
+	// Keep the work in flight until repeated interrupts actually reach it.
+	<-repeated
 
 	// Allow the function to finish
 	// The wrapper should stop interrupting immediately after.
 	close(allowReturn)
 	err := <-doneErrCh
 	require.NoError(t, err)
-	require.False(t, testTookTooLong, "The test took too long without calling enough interruptions")
 
 	// Validate that interruptions stop after the wrapped function finishes.
 	finalCount := count.Load()
@@ -155,13 +149,18 @@ func TestRunWithCtxInterrupt_Cancel_ReturnsPromptlyAfterDone(t *testing.T) {
 
 // Test that recursively wrapping with the same context only spawns a single interrupter goroutine.
 func TestRunWithCtxInterrupt_RecursiveOnlyOneGoroutine(t *testing.T) {
-	// Set a high interval to ensure only one call per goroutine until deadline set below
-	patchVar(t, &interruptInterval, 1*time.Second)
+	// Observe the first callback without counting periodic repeats.
+	patchVar(t, &interruptInterval, time.Hour)
+	interrupted := make(chan struct{}, 1)
 
 	// Stub Interrupt to count calls
 	var interruptCount atomic.Int32
 	patchVar(t, &mapping.Interrupt, func(_ mapping.Connection) {
 		interruptCount.Add(1)
+		select {
+		case interrupted <- struct{}{}:
+		default:
+		}
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -190,18 +189,11 @@ func TestRunWithCtxInterrupt_RecursiveOnlyOneGoroutine(t *testing.T) {
 	<-started
 	cancel()
 
-	// Give the scheduler a brief moment to start the outer interrupter goroutine.
-	deadline := time.Now().Add(50 * time.Millisecond)
-	for time.Now().Before(deadline) && interruptCount.Load() == 0 {
-		time.Sleep(200 * time.Microsecond)
-	}
-
-	// Only one interrupter goroutine should have been spawned despite nesting.
-	require.Equal(t, int32(1), interruptCount.Load(), "only one interrupter goroutine should be spawned for recursive wrapping")
-
-	// Finish the innermost work and ensure no error is returned.
+	// Wait for the callback instead of assuming it ran within a scheduling window.
+	<-interrupted
 	close(allowReturn)
 	require.NoError(t, <-doneErrCh)
+	require.Equal(t, int32(1), interruptCount.Load(), "only one interrupter goroutine should be spawned for recursive wrapping")
 }
 
 // Test that a panic in fn after cancellation still stops the interrupter goroutine.
