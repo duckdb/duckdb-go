@@ -78,29 +78,45 @@ func setPrimitive[T any](vec *vector, rowIdx mapping.IdxT, v T) {
 	*(*T)(ptr) = v
 }
 
+// setIntegerInput checks integer destinations before writing the vector.
+// A round trip alone misses sign changes such as int64(-1) to uint64.
+func setIntegerInput[T numericType, S numericType](vec *vector, rowIdx mapping.IdxT, v S) error {
+	converted := T(v)
+	switch any(converted).(type) {
+	case float32, float64:
+		// Integer-to-float writes may round.
+	default:
+		if S(converted) != v || (converted < 0) != (v < 0) {
+			return fmt.Errorf("value %v out of range for %s", v, typeName(vec.Type))
+		}
+	}
+	setPrimitive(vec, rowIdx, converted)
+	return nil
+}
+
 func setNumeric[S any, T numericType](vec *vector, rowIdx mapping.IdxT, val S) error {
 	var fv T
 	switch v := any(val).(type) {
 	case uint8:
-		fv = T(v)
+		return setIntegerInput[T](vec, rowIdx, v)
 	case int8:
-		fv = T(v)
+		return setIntegerInput[T](vec, rowIdx, v)
 	case uint16:
-		fv = T(v)
+		return setIntegerInput[T](vec, rowIdx, v)
 	case int16:
-		fv = T(v)
+		return setIntegerInput[T](vec, rowIdx, v)
 	case uint32:
-		fv = T(v)
+		return setIntegerInput[T](vec, rowIdx, v)
 	case int32:
-		fv = T(v)
+		return setIntegerInput[T](vec, rowIdx, v)
 	case uint64:
-		fv = T(v)
+		return setIntegerInput[T](vec, rowIdx, v)
 	case int64:
-		fv = T(v)
+		return setIntegerInput[T](vec, rowIdx, v)
 	case uint:
-		fv = T(v)
+		return setIntegerInput[T](vec, rowIdx, v)
 	case int:
-		fv = T(v)
+		return setIntegerInput[T](vec, rowIdx, v)
 	case float32:
 		fv = T(v)
 	case float64:

@@ -2422,3 +2422,28 @@ func TestAppenderMapConversion(t *testing.T) {
 	}
 	require.Equal(t, testMap, Map(resultMap))
 }
+
+func TestAppenderRejectsIntegerOverflow(t *testing.T) {
+	for _, appenderType := range appenderTypes {
+		t.Run(appenderType, func(t *testing.T) {
+			c, db, conn, a := prepareAppender(t, appenderType, `
+				CREATE TABLE test (s TINYINT, u UTINYINT, i BIGINT, j UBIGINT)`)
+			defer cleanupAppender(t, c, db, conn, a)
+
+			require.ErrorContains(t, a.AppendRow(128, nil, nil, nil), "out of range")
+			require.ErrorContains(t, a.AppendRow(-129, nil, nil, nil), "out of range")
+			require.ErrorContains(t, a.AppendRow(nil, uint16(256), nil, nil), "out of range")
+			require.ErrorContains(t, a.AppendRow(nil, nil, uint64(math.MaxUint64), nil), "out of range")
+			require.ErrorContains(t, a.AppendRow(nil, nil, nil, int64(-1)), "out of range")
+
+			require.NoError(t, a.AppendRow(int16(-128), 255, uint64(math.MaxInt64), uint64(math.MaxUint64)))
+			require.NoError(t, a.Flush())
+			var total, valid int
+			require.NoError(t, db.QueryRow(`SELECT count(*), count(*) FILTER (
+				WHERE s = -128 AND u = 255 AND i = 9223372036854775807 AND j = 18446744073709551615)
+				FROM test`).Scan(&total, &valid))
+			require.Equal(t, 1, total)
+			require.Equal(t, 1, valid)
+		})
+	}
+}
