@@ -1018,6 +1018,27 @@ func TestTime(t *testing.T) {
 	require.True(t, timeTZ.Equal(res), "expected %v, got %v", timeTZ, res)
 }
 
+func TestTimeTZOffsetBounds(t *testing.T) {
+	db := openDbWrapper(t, ``)
+	defer closeDbWrapper(t, db)
+
+	const limit = 16*60*60 - 1
+	for _, offset := range []int{-limit - 1, -limit, limit, limit + 1} {
+		value := time.Date(1, time.January, 1, 11, 42, 23, 123000, time.FixedZone("", offset))
+		for _, arg := range []any{value, Typed(value, TYPE_TIME_TZ)} {
+			var got time.Time
+			err := db.QueryRow(`SELECT ?::TIMETZ`, arg).Scan(&got)
+			if offset < -limit || offset > limit {
+				require.ErrorIs(t, err, errCouldNotBind, "offset %d", offset)
+				require.ErrorContains(t, err, convertErrMsg)
+				continue
+			}
+			require.NoError(t, err)
+			require.Equal(t, value, got)
+		}
+	}
+}
+
 func TestTimeMicros(t *testing.T) {
 	db := openDbWrapper(t, ``)
 	defer closeDbWrapper(t, db)
