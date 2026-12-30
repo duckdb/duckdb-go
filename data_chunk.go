@@ -109,8 +109,23 @@ func setChunkVal[T any](chunk *DataChunk, colIdx, rowIdx int, val T) error {
 		return getError(errAPI, err)
 	}
 
-	if err = setVectorVal(&chunk.columns[colIdx], mapping.IdxT(rowIdx), val); err != nil {
+	column := &chunk.columns[colIdx]
+	idx := mapping.IdxT(rowIdx)
+	// Fixed-position children reuse the same slots. Clear their old NULLs
+	// before the setter writes any new ones. LIST and MAP append new slots.
+	fixedChildren := column.Type == TYPE_STRUCT || column.Type == TYPE_UNION || column.Type == TYPE_ARRAY
+	if fixedChildren {
+		column.clearRowNulls(idx)
+	}
+	if err = setVectorVal(column, idx, val); err != nil {
+		if fixedChildren {
+			// Don't expose a partially written nested value.
+			column.setNull(idx)
+		}
 		return setValueError(colIdx, rowIdx, err)
+	}
+	if column.getNull(idx) && !isNullInput(val) {
+		mapping.ValiditySetRowValid(column.maskPtr, idx)
 	}
 
 	return nil

@@ -465,12 +465,13 @@ func (a *Appender) appendRowSlice(args []driver.Value) error {
 		if _, ok := val.(*UUID); !ok {
 			val, _, err = driverValue(val)
 		}
-		if err != nil {
-			err = setValueError(i, a.rowCount, err)
-		} else {
-			err = a.chunk.SetValue(i, a.rowCount, val)
+		if err == nil {
+			// Appenders write fresh slots and clear failed rows below, so they
+			// don't need the overwrite handling in DataChunk.SetValue.
+			err = setVectorVal(&a.chunk.columns[i], mapping.IdxT(a.rowCount), any(val))
 		}
 		if err != nil {
+			err = setValueError(i, a.rowCount, err)
 			// The next row reuses this slot, so clear the NULLs written by the
 			// columns this attempt reached.
 			for j := range a.chunk.columns[:i+1] {
