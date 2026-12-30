@@ -2261,6 +2261,17 @@ func TestOrderedMapJSON(t *testing.T) {
 	require.Equal(t, om.Values(), got.Values())
 }
 
+func TestOrderedMapJSONDuplicateKeys(t *testing.T) {
+	var got OrderedMap
+	require.NoError(t, json.Unmarshal([]byte(`{"a":1,"b":2,"a":3}`), &got))
+	require.Equal(t, []any{"b", "a"}, got.Keys())
+	require.Equal(t, []any{float64(2), float64(3)}, got.Values())
+
+	data, err := json.Marshal(got)
+	require.NoError(t, err)
+	require.Equal(t, `{"b":2,"a":3}`, string(data))
+}
+
 func testTemporalWritePaths(t *testing.T, conn *sql.Conn, a *Appender, value time.Time, columns []Type, check func(*testing.T, error)) {
 	t.Helper()
 	ctx := context.Background()

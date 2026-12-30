@@ -727,8 +727,9 @@ func (om *OrderedMap) UnmarshalJSON(data []byte) error {
 		if err = dec.Decode(&val); err != nil {
 			return err
 		}
-		om.keys = append(om.keys, key)
-		om.values = append(om.values, val)
+		// Match Set (and encoding/json into a map): a repeated key keeps
+		// only its last occurrence, at that occurrence's position.
+		om.Set(key, val)
 	}
 	_, err = dec.Token() // closing '}'
 	return err
