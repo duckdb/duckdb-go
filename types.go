@@ -872,6 +872,10 @@ func castToTime(val any) (time.Time, error) {
 
 // DuckDB reserves -MaxInt64 and MaxInt64 for negative and positive infinity.
 var (
+	minTimestampMS = time.UnixMilli(math.MinInt64).UTC()
+	maxTimestampMS = time.UnixMilli(math.MaxInt64).UTC().Add(-time.Nanosecond)
+	minTimestamp   = time.UnixMicro(math.MinInt64).UTC()
+	maxTimestamp   = time.UnixMicro(math.MaxInt64).UTC().Add(-time.Nanosecond)
 	minTimestampNS = time.Unix(0, math.MinInt64).UTC()
 	maxTimestampNS = time.Unix(0, math.MaxInt64-1).UTC()
 )
@@ -885,25 +889,29 @@ func getTSTicks(t Type, val any) (int64, error) {
 	if t == TYPE_TIMESTAMP_S {
 		return ti.Unix(), nil
 	}
-	if t == TYPE_TIMESTAMP_MS {
-		return ti.UnixMilli(), nil
+	// Check the instant before converting to ticks. The last finite tick
+	// includes any smaller fraction that will be discarded on conversion.
+	minimum, maximum := minTimestampNS, maxTimestampNS
+	switch t {
+	case TYPE_TIMESTAMP_MS:
+		minimum, maximum = minTimestampMS, maxTimestampMS
+	case TYPE_TIMESTAMP, TYPE_TIMESTAMP_TZ:
+		minimum, maximum = minTimestamp, maxTimestamp
 	}
-
-	year := ti.Year()
-	if t == TYPE_TIMESTAMP || t == TYPE_TIMESTAMP_TZ {
-		if year < -290307 || year > 294246 {
-			return 0, conversionError(year, -290307, 294246)
-		}
-		return ti.UnixMicro(), nil
-	}
-
-	// Check the instant before UnixNano can wrap. Both boundary years are partial.
-	if ti.Before(minTimestampNS) || ti.After(maxTimestampNS) {
+	if ti.Before(minimum) || ti.After(maximum) {
 		return 0, fmt.Errorf("%s: cannot convert %s, minimum: %s, maximum: %s",
 			convertErrMsg, ti.UTC().Format(time.RFC3339Nano),
-			minTimestampNS.Format(time.RFC3339Nano), maxTimestampNS.Format(time.RFC3339Nano))
+			minimum.Format(time.RFC3339Nano), maximum.Format(time.RFC3339Nano))
 	}
-	ticks := ti.UnixNano()
+	var ticks int64
+	switch t {
+	case TYPE_TIMESTAMP_MS:
+		ticks = ti.UnixMilli()
+	case TYPE_TIMESTAMP, TYPE_TIMESTAMP_TZ:
+		ticks = ti.UnixMicro()
+	default:
+		ticks = ti.UnixNano()
+	}
 	if ticks == -math.MaxInt64 {
 		return 0, fmt.Errorf("%s: cannot convert %s, reserved for negative infinity",
 			convertErrMsg, ti.UTC().Format(time.RFC3339Nano))

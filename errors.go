@@ -30,10 +30,6 @@ func castErrorForValue(v any, expected string) error {
 	return castError(actual, expected)
 }
 
-func conversionError(actual, min, max int) error {
-	return fmt.Errorf("%s: cannot convert %d, minimum: %d, maximum: %d", convertErrMsg, actual, min, max)
-}
-
 func timeRangeError(actual, min, max int64) error {
 	return fmt.Errorf("%s: cannot convert TIME %d microseconds, minimum: %d, maximum: %d", convertErrMsg, actual, min, max)
 }
