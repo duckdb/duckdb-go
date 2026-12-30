@@ -3,6 +3,7 @@ package duckdb
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/big"
 	"reflect"
 	"time"
@@ -356,7 +357,36 @@ func setDecimal[S any](vec *vector, rowIdx mapping.IdxT, val S) error {
 		}
 		return setDecimalCoefficient(vec, rowIdx, converted)
 	}
+	// Raw numbers are already coefficients. Check the declared precision
+	// before converting to the (potentially wider) physical integer.
+	if !fitsDecimalWidth(val, vec.decimalWidth) {
+		return errDecimalValueExceedsWidth
+	}
 	return setDecimalCoefficient(vec, rowIdx, val)
+}
+
+func fitsDecimalWidth(val any, width uint8) bool {
+	limit := &decimalPowers[width]
+	v := reflect.ValueOf(val)
+	switch v.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return !limit.IsInt64() || (v.Int() > -limit.Int64() && v.Int() < limit.Int64())
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return !limit.IsUint64() || v.Uint() < limit.Uint64()
+	case reflect.Float32, reflect.Float64:
+		f := v.Float()
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return false
+		}
+		// Match the setter's truncation without rounding the width limit.
+		coefficient, _ := new(big.Float).SetFloat64(f).Int(nil)
+		return coefficient.CmpAbs(limit) < 0
+	}
+	if n, ok := val.(*big.Int); ok {
+		return n.CmpAbs(limit) < 0
+	}
+	// Let the setter report unsupported types.
+	return true
 }
 
 func setDecimalCoefficient[S any](vec *vector, rowIdx mapping.IdxT, val S) error {

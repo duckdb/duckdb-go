@@ -1641,6 +1641,28 @@ func TestAppenderDecimalScale(t *testing.T) {
 	}
 }
 
+func TestAppenderDecimalCoefficientWidth(t *testing.T) {
+	for _, appenderType := range appenderTypes {
+		t.Run(appenderType, func(t *testing.T) {
+			c, db, conn, a := prepareAppender(t, appenderType, `
+				CREATE TABLE test (a DECIMAL(4,2), b DECIMAL(9,0), c DECIMAL(18,0), d DECIMAL(19,0))`)
+			defer cleanupAppender(t, c, db, conn, a)
+
+			// Each coefficient fits the physical integer but exceeds the column width.
+			require.ErrorIs(t, a.AppendRow(10000, nil, nil, nil), errDecimalValueExceedsWidth)
+			require.ErrorIs(t, a.AppendRow(nil, -1000000000, nil, nil), errDecimalValueExceedsWidth)
+			require.ErrorIs(t, a.AppendRow(nil, nil, int64(1e18), nil), errDecimalValueExceedsWidth)
+			require.ErrorIs(t, a.AppendRow(nil, nil, nil, uint64(1e19)), errDecimalValueExceedsWidth)
+
+			require.NoError(t, a.AppendRow(9999, -999999999, int64(1e18)-1, uint64(1e19)-1))
+			require.NoError(t, a.Flush())
+			var got string
+			require.NoError(t, db.QueryRow("SELECT concat_ws(',', a, b, c, d) FROM test").Scan(&got))
+			require.Equal(t, "99.99,-999999999,999999999999999999,9999999999999999999", got)
+		})
+	}
+}
+
 func TestAppenderDecimalRejectsHugeInt(t *testing.T) {
 	for _, width := range []uint8{4, 9, 18, 19, 38} {
 		t.Run(fmt.Sprintf("width_%d", width), func(t *testing.T) {

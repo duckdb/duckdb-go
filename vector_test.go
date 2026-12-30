@@ -4,6 +4,7 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/big"
 	"testing"
 	"time"
@@ -176,6 +177,29 @@ func TestSetChunkValueJSON(t *testing.T) {
 	got, err = chunk.GetValue(0, 3)
 	require.NoError(t, err)
 	require.Equal(t, "eyJhIjozfQ==", got)
+}
+
+func TestSetChunkValueDecimalCoefficientWidth(t *testing.T) {
+	info, err := NewDecimalInfo(38, 2)
+	require.NoError(t, err)
+	chunk := newTestChunk(t, info.logicalType())
+	limit := new(big.Int).Exp(big.NewInt(10), big.NewInt(38), nil)
+	require.ErrorIs(t, SetChunkValue(chunk, 0, 0, limit), errDecimalValueExceedsWidth)
+	require.ErrorIs(t, SetChunkValue(chunk, 0, 0, new(big.Int).Neg(limit)), errDecimalValueExceedsWidth)
+	require.NoError(t, SetChunkValue(chunk, 0, 0, new(big.Int).Sub(limit, big.NewInt(1))))
+}
+
+func TestSetChunkValueDecimalFloatCoefficient(t *testing.T) {
+	info, err := NewDecimalInfo(4, 2)
+	require.NoError(t, err)
+	chunk := newTestChunk(t, info.logicalType())
+	for _, v := range []float64{10000, -10000, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		require.ErrorIs(t, SetChunkValue(chunk, 0, 0, v), errDecimalValueExceedsWidth)
+	}
+	require.NoError(t, SetChunkValue(chunk, 0, 0, float32(-9999.5)))
+	got, err := chunk.GetValue(0, 0)
+	require.NoError(t, err)
+	require.Equal(t, Decimal{Width: 4, Scale: 2, Value: big.NewInt(-9999)}, got)
 }
 
 func TestSetChunkValueDecimalRejectsHugeInt(t *testing.T) {
