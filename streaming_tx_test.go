@@ -151,7 +151,7 @@ func TestStreamingResultsTxCancelInterrupts(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, rows.Next())
 
-		time.AfterFunc(100*time.Millisecond, cancel)
+		cancelOnFetch(t, cancel)
 		start := time.Now()
 		require.ErrorIs(t, rows.Close(), context.Canceled)
 		require.Less(t, time.Since(start), 10*time.Second)
@@ -244,9 +244,7 @@ func TestStreamingResultsCancelDuringDrainIsReported(t *testing.T) {
 		require.NoError(t, err)
 		defer closeRowsWrapper(t, rows)
 		require.True(t, rows.Next())
-		// Start cancellation after the first row, so it interrupts Close's drain
-		// rather than query setup or the first fetch on a slow runner.
-		time.AfterFunc(200*time.Millisecond, cancel)
+		cancelOnFetch(t, cancel)
 		require.ErrorIs(t, rows.Close(), context.Canceled)
 
 		err = tx.Commit()

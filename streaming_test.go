@@ -186,6 +186,18 @@ func TestStreamingResultsKeepUDFContext(t *testing.T) {
 	}
 }
 
+// cancelOnFetch requests cancellation after query setup, once Next or Close reaches
+// the native fetch boundary. A timer before that boundary can cancel setup or let
+// database/sql close the rows before the operation under test starts.
+func cancelOnFetch(t *testing.T, cancel context.CancelFunc) {
+	t.Helper()
+	fetch := mapping.FetchChunk
+	patchVar(t, &mapping.FetchChunk, func(res mapping.Result) mapping.DataChunk {
+		cancel()
+		return fetch(res)
+	})
+}
+
 // Cancellation must interrupt a streaming query while it is fetched, not only while it starts.
 func TestStreamingResultsCancelInterruptsFetch(t *testing.T) {
 	for _, path := range streamPaths {
@@ -197,7 +209,7 @@ func TestStreamingResultsCancelInterruptsFetch(t *testing.T) {
 
 			ctx, cancel := context.WithCancel(WithStreamingResults(context.Background()))
 			defer cancel()
-			time.AfterFunc(100*time.Millisecond, cancel)
+			cancelOnFetch(t, cancel)
 
 			start := time.Now()
 			_, nextErr, closeErr := path.run(t, c, ctx, endlessCountQuery, -1, nil)
