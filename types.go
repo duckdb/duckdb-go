@@ -309,13 +309,9 @@ func numToBigInt(val any) (*big.Int, error) {
 	case int:
 		return big.NewInt(int64(v)), nil
 	case float32:
-		bigFloat := new(big.Float).SetFloat64(float64(v))
-		bigInt, _ := bigFloat.Int(nil)
-		return bigInt, nil
+		return floatToBigInt(float64(v))
 	case float64:
-		bigFloat := new(big.Float).SetFloat64(v)
-		bigInt, _ := bigFloat.Int(nil)
-		return bigInt, nil
+		return floatToBigInt(v)
 	case HugeInt:
 		return v.bigInt(), nil
 	case *HugeInt:
@@ -343,6 +339,14 @@ func numToBigInt(val any) (*big.Int, error) {
 	default:
 		return nil, castError(reflect.TypeOf(val).String(), "*big.Int")
 	}
+}
+
+func floatToBigInt(v float64) (*big.Int, error) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return nil, castError(fmt.Sprint(v), "*big.Int")
+	}
+	i, _ := new(big.Float).SetFloat64(v).Int(nil)
+	return i, nil
 }
 
 func hugeIntFromNative(i *big.Int) (mapping.HugeInt, error) {

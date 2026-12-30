@@ -987,6 +987,26 @@ func testAppenderSignedHugeInt(t *testing.T, sqlType string) {
 	}
 }
 
+func TestAppenderRejectsNonFiniteBigIntegers(t *testing.T) {
+	for _, typ := range []string{"HUGEINT", "UHUGEINT", "BIGNUM"} {
+		t.Run(typ, func(t *testing.T) {
+			c, db, conn, a := prepareAppender(t, appenderTypeDefault, "CREATE TABLE test (v "+typ+")")
+			defer cleanupAppender(t, c, db, conn, a)
+
+			for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+				require.Error(t, a.AppendRow(v))
+				require.Error(t, a.AppendRow(float32(v)))
+			}
+
+			require.NoError(t, a.AppendRow(42.75))
+			require.NoError(t, a.Flush())
+			var value string
+			require.NoError(t, db.QueryRow("SELECT v::VARCHAR FROM test").Scan(&value))
+			require.Equal(t, "42", value)
+		})
+	}
+}
+
 func TestAppenderHugeInt(t *testing.T) {
 	testAppenderSignedHugeInt(t, "HUGEINT")
 }
