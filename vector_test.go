@@ -220,6 +220,9 @@ func TestSetChunkValueNumericConversionsPreserveAdjacentRows(t *testing.T) {
 		{"UBIGINT", TYPE_UBIGINT, func(chunk DataChunk, row int) error {
 			return SetChunkValue(chunk, 0, row, uint(88))
 		}, uint64(88)},
+		{"FLOAT rounds integers", TYPE_FLOAT, func(chunk DataChunk, row int) error {
+			return SetChunkValue(chunk, 0, row, int32(1<<24+1))
+		}, float32(1 << 24)},
 		{"FLOAT", TYPE_FLOAT, func(chunk DataChunk, row int) error {
 			return SetChunkValue(chunk, 0, row, float64(99.5))
 		}, float32(99.5)},
