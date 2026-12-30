@@ -605,7 +605,7 @@ func TestTransactionStatementErrors(t *testing.T) {
 		{name: "invalid string", sql: "SELECT 1\x00"},
 		{name: "unsupported type", sql: "SELECT 1::INTEGER", read: "next", abandons: true},
 		{name: "canceled stream", sql: "SELECT i FROM range(2000000) t(i)", read: "cancel", abandons: true},
-		{name: "interrupted execution", sql: "SELECT sum(i::HUGEINT * j::HUGEINT) FROM range(1000000) t(i), range(1000000) u(j)", read: "interrupt", aborts: true},
+		{name: "cancellation during close", sql: "SELECT sum(i::HUGEINT * j::HUGEINT) FROM range(1000000) t(i), range(1000000) u(j)", read: "interrupt"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			db := openDB(t, "")
@@ -639,7 +639,9 @@ func TestTransactionStatementErrors(t *testing.T) {
 				case "interrupt":
 					timer := time.AfterFunc(20*time.Millisecond, cancel)
 					defer timer.Stop()
-					err = rows.Close()
+					// Cancellation can precede native draining, and database/sql's
+					// watcher may close the rows before this call does.
+					err = errors.Join(rows.Close(), rows.Err())
 					require.ErrorIs(t, err, context.Canceled)
 				}
 			}
@@ -647,20 +649,24 @@ func TestTransactionStatementErrors(t *testing.T) {
 			statementErr := err
 			err = tx.Commit()
 			var count int64
-			if test.aborts {
+			switch {
+			case test.aborts:
 				var native *capi2.Error
 				require.ErrorAs(t, statementErr, &native)
 				require.ErrorIs(t, err, native, "Commit must report the original native failure")
-				if test.read == "interrupt" {
-					require.ErrorIs(t, err, context.Canceled)
+			case test.read == "interrupt":
+				require.ErrorIs(t, err, context.Canceled)
+				var native *capi2.Error
+				if errors.As(statementErr, &native) {
+					require.ErrorIs(t, err, native, "Commit must preserve a native drain failure when present")
 				}
-			} else if test.abandons {
+			case test.abandons:
 				require.ErrorContains(t, err, statementErr.Error(), "Commit must report abandoned incomplete results")
 				if test.read == "cancel" {
 					var native *capi2.Error
 					require.NotErrorAs(t, err, &native, "canceling idle rows must not start native draining")
 				}
-			} else {
+			default:
 				require.NoError(t, err, "client-side errors must preserve the native transaction")
 				count = 1
 			}
