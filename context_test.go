@@ -57,54 +57,37 @@ func TestRunWithCtxInterrupt_NoCancel_NoInterrupt(t *testing.T) {
 
 // Test that after cancellation, Interrupt is invoked repeatedly until fn returns.
 func TestRunWithCtxInterrupt_Cancel_RepeatsUntilDone(t *testing.T) {
-	// Use a shorter interval for testing.
-	patchVar(t, &interruptInterval, 100*time.Millisecond)
-
-	var count atomic.Int64
-	repeated := make(chan struct{})
-	patchVar(t, &mapping.Interrupt, func(_ mapping.Connection) {
+	patchVar(t, &interruptInterval, time.Millisecond)
+	var count atomic.Int32
+	thirdInterrupt := make(chan struct{})
+	patchVar(t, &mapping.Interrupt, func(mapping.Connection) {
 		if count.Add(1) == 3 {
-			close(repeated)
+			close(thirdInterrupt)
 		}
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
+	// Bound startup too, in case the wrapper waits for cancellation before calling fn.
+	ctx, cancel := context.WithTimeout(context.Background(), syncTimeout)
 	defer cancel()
-
-	started := make(chan struct{})
-	allowReturn := make(chan struct{})
-
+	var stopped atomic.Bool
 	var dummyConn mapping.Connection
-	doneErrCh := make(chan error)
-	go func() {
-		err := runWithCtxInterrupt(ctx, dummyConn, func(_ context.Context) error {
-			// Signal that fn is running.
-			close(started)
-			// Wait until test allows return, in the meantime, Interrupts should be happening.
-			<-allowReturn
-			return nil
-		})
-		doneErrCh <- err
-	}()
-
-	// Wait until the function has started, then cancel the context to trigger interrupts.
-	<-started
-	cancel()
-
-	// Keep the work in flight until repeated interrupts actually reach it.
-	<-repeated
-
-	// Allow the function to finish
-	// The wrapper should stop interrupting immediately after.
-	close(allowReturn)
-	err := <-doneErrCh
+	err := runWithCtxInterrupt(ctx, dummyConn, func(wctx context.Context) error {
+		// Stop joins the interrupt loop. Observe its completion directly and
+		// keep a fallback so a leaked loop cannot outlive the patched Interrupt.
+		scope := wctx.Value(interruptScopeKey{}).(*interruptScope)
+		stop := scope.stop
+		t.Cleanup(stop)
+		scope.stop = func() {
+			stop()
+			stopped.Store(true)
+		}
+		require.NoError(t, ctx.Err(), "the callback must start before cancellation")
+		cancel()
+		requireRecv(t, thirdInterrupt, "cancellation did not interrupt the callback three times")
+		return nil
+	})
 	require.NoError(t, err)
-
-	// Validate that interruptions stop after the wrapped function finishes.
-	finalCount := count.Load()
-	// Wait longer than interruptInterval
-	time.Sleep(interruptInterval + 100*time.Millisecond)
-	require.Equal(t, finalCount, count.Load(), "Interrupt should not be called after fn returns")
+	require.True(t, stopped.Load(), "the wrapper must stop the interrupter before returning")
 }
 
 func TestRunWithCtxInterrupt_Cancel_ReturnsPromptlyAfterDone(t *testing.T) {
