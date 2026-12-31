@@ -11,7 +11,6 @@ import (
 	"math/big"
 	"math/rand"
 	"os"
-	"strings"
 	"testing"
 	"time"
 	_ "time/tzdata"
@@ -129,24 +128,23 @@ const (
 
 var appenderTypes = []string{appenderTypeDefault, appenderTypeTable}
 
-func prepareAppender[T require.TestingT](t T, appenderType, createQuery string) (*Connector, *sql.DB, driver.Conn, *Appender) {
-	c := newConnectorWrapper(t, ``, nil)
+func openAppenderDB[T require.TestingT](t T, dsn string) (*Connector, *sql.DB, driver.Conn) {
+	c := newConnectorWrapper(t, dsn, nil)
+	return c, sql.OpenDB(c), openDriverConnWrapper(t, c)
+}
 
-	// Create the table.
-	db := sql.OpenDB(c)
+func appenderForTestTable[T require.TestingT](t T, conn driver.Conn, appenderType string) *Appender {
+	if appenderType == appenderTypeTable {
+		return newTableAppenderWrapper(t, &conn, `INSERT INTO test FROM appended_data`, "", "", "test", nil)
+	}
+	return newAppenderWrapper(t, &conn, "", "test")
+}
+
+func prepareAppender[T require.TestingT](t T, appenderType, createQuery string) (*Connector, *sql.DB, driver.Conn, *Appender) {
+	c, db, conn := openAppenderDB(t, ``)
 	_, err := db.Exec(createQuery)
 	require.NoError(t, err)
-
-	conn := openDriverConnWrapper(t, c)
-
-	if appenderType == "table" {
-		appendQuery := `INSERT INTO test FROM appended_data`
-		a := newTableAppenderWrapper(t, &conn, appendQuery, "", "", "test", []string{})
-		return c, db, conn, a
-	}
-
-	a := newAppenderWrapper(t, &conn, "", "test")
-	return c, db, conn, a
+	return c, db, conn, appenderForTestTable(t, conn, appenderType)
 }
 
 func prepareAppenderWithColumns[T require.TestingT](t T, query string, columns []string) (*Connector, *sql.DB, driver.Conn, *Appender) {
@@ -734,12 +732,15 @@ func TestAppenderNullableValues(t *testing.T) {
 		{"JSON", "JSON", `"nullable"`, sql.NullString{String: "nullable", Valid: true}, sql.NullString{String: "ignored"}},
 		{"Valuer before MarshalJSON", "JSON", `"valuer"`, appenderValuer{value: "valuer"}, appenderValuer{}},
 	}
+
+	c, db, conn := openAppenderDB(t, `?threads=1`)
+	defer cleanupDb(t, c, db, conn)
 	for _, appenderType := range appenderTypes {
 		for _, tt := range tests {
 			t.Run(appenderType+"/"+tt.name, func(t *testing.T) {
-				c, db, conn, a := prepareAppender(t, appenderType,
-					`CREATE TABLE test (id INTEGER, value `+tt.sqlType+`)`)
-				defer cleanupAppender(t, c, db, conn, a)
+				createTable(t, db, `CREATE OR REPLACE TABLE test (id INTEGER, value `+tt.sqlType+`)`)
+				a := appenderForTestTable(t, conn, appenderType)
+				defer closeAppenderWrapper(t, a)
 
 				for i, value := range []driver.Value{tt.valid, tt.invalid, tt.valid} {
 					require.NoError(t, a.AppendRow(i, value))
@@ -884,18 +885,18 @@ func TestAppenderUUID(t *testing.T) {
 	}
 }
 
-func testAppenderEnum(t *testing.T, dictSize int) {
+func testAppenderEnum(t *testing.T, db *sql.DB, conn driver.Conn, dictSize int) {
 	enumVal := func(i int) string {
 		return fmt.Sprintf("enum_%04d", i)
 	}
 
-	values := make([]string, dictSize)
-	for i := range values {
-		values[i] = fmt.Sprintf(`'%s'`, enumVal(i))
-	}
-	ddl := fmt.Sprintf(`CREATE TABLE test (val ENUM(%s))`, strings.Join(values, ","))
-	c, db, conn, a := prepareAppender(t, appenderTypeDefault, ddl)
-	defer cleanupAppender(t, c, db, conn, a)
+	// Build the ordered dictionary in DuckDB to avoid parsing thousands of literals.
+	enum := fmt.Sprintf("enum_%d", dictSize)
+	createTable(t, db, fmt.Sprintf(`CREATE TYPE %s AS ENUM (
+		SELECT printf('enum_%%04d', i) FROM range(%d) t(i) ORDER BY i)`, enum, dictSize))
+	createTable(t, db, `CREATE OR REPLACE TABLE test (val `+enum+`)`)
+	a := appenderForTestTable(t, conn, appenderTypeDefault)
+	defer closeAppenderWrapper(t, a)
 
 	first := enumVal(0)
 	last := enumVal(dictSize - 1)
@@ -920,6 +921,7 @@ func testAppenderEnum(t *testing.T, dictSize int) {
 		require.NoError(t, res.Scan(&r))
 		rows = append(rows, r)
 	}
+	require.NoError(t, res.Err())
 	require.Len(t, rows, 3)
 	require.Equal(t, first, *rows[0])
 	require.Equal(t, last, *rows[1])
@@ -927,11 +929,14 @@ func testAppenderEnum(t *testing.T, dictSize int) {
 }
 
 func TestAppenderEnum(t *testing.T) {
-	t.Run("utinyint_dict", func(t *testing.T) { testAppenderEnum(t, 4) })
+	c, db, conn := openAppenderDB(t, `?threads=1`)
+	defer cleanupDb(t, c, db, conn)
+
+	t.Run("utinyint_dict", func(t *testing.T) { testAppenderEnum(t, db, conn, 4) })
 	// More than 256 dictionary entries force a USMALLINT internal type.
-	t.Run("usmallint_dict", func(t *testing.T) { testAppenderEnum(t, 300) })
+	t.Run("usmallint_dict", func(t *testing.T) { testAppenderEnum(t, db, conn, 300) })
 	// More than 65536 dictionary entries force a UINTEGER internal type.
-	t.Run("uinteger_dict", func(t *testing.T) { testAppenderEnum(t, 65540) })
+	t.Run("uinteger_dict", func(t *testing.T) { testAppenderEnum(t, db, conn, 65540) })
 }
 
 func newAppenderHugeIntTest[T numericType](val T, expected *big.Int, db *sql.DB, a *Appender) func(t *testing.T) {
