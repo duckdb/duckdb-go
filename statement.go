@@ -51,6 +51,7 @@ type Stmt struct {
 	preparedStmt     *mapping.PreparedStatement
 	closeOnRowsClose bool
 	bound            bool
+	needsClear       bool
 	closed           bool
 	rows             bool
 	// True, if Conn.Close destroyed the statement, else false.
@@ -630,6 +631,14 @@ func (s *Stmt) bind(args []driver.NamedValue) error {
 	// Binding updates the prepared statement one parameter at a time. A failed rebind
 	// must not leave a mix of old and new values available to ExecBound or QueryBound.
 	s.bound = false
+
+	// DuckDB can report the last bound type for a parameter that was untyped
+	// at prepare time. Clear it before looking up the next argument's type.
+	if s.needsClear && mapping.ClearBindings(*s.preparedStmt) == mapping.StateError {
+		return errCouldNotBind
+	}
+	// Even a failed bind can leave some parameters set.
+	s.needsClear = len(args) != 0
 
 	// relaxed length check allow for unused parameters.
 	for i := range s.NumInput() {
