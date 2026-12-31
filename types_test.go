@@ -898,6 +898,38 @@ func TestBlobBoundary(t *testing.T) {
 	}
 }
 
+func TestCompositeScanReplacesPreviousRow(t *testing.T) {
+	db := openDbWrapper(t, "")
+	defer closeDbWrapper(t, db)
+
+	rows, err := db.Query(`SELECT items, attrs FROM (VALUES
+		(1, [1, 2], '{"a": 1}'::JSON),
+		(2, [3], '{"b": 2}'::JSON),
+		(3, NULL, NULL)
+	) AS t(id, items, attrs) ORDER BY id`)
+	require.NoError(t, err)
+	defer closeRowsWrapper(t, rows)
+
+	var items Composite[[]int]
+	var attrs Composite[map[string]int]
+	require.True(t, rows.Next())
+	require.NoError(t, rows.Scan(&items, &attrs))
+	firstItems, firstAttrs := items.Get(), attrs.Get()
+
+	require.True(t, rows.Next())
+	require.NoError(t, rows.Scan(&items, &attrs))
+	require.Equal(t, []int{3}, items.Get())
+	require.Equal(t, map[string]int{"b": 2}, attrs.Get())
+	require.Equal(t, []int{1, 2}, firstItems)
+	require.Equal(t, map[string]int{"a": 1}, firstAttrs)
+
+	require.True(t, rows.Next())
+	require.NoError(t, rows.Scan(&items, &attrs))
+	require.Nil(t, items.Get())
+	require.Nil(t, attrs.Get())
+	require.NoError(t, rows.Err())
+}
+
 func TestList(t *testing.T) {
 	db := openDbWrapper(t, ``)
 	defer closeDbWrapper(t, db)
