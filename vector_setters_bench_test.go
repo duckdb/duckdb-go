@@ -1,6 +1,7 @@
 package duckdb
 
 import (
+	"math/big"
 	"testing"
 	"time"
 )
@@ -79,4 +80,32 @@ func BenchmarkSetChunkValueDispatchTypes(b *testing.B) {
 			{2},
 		})
 	})
+}
+
+func BenchmarkSetChunkBigNum(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		bits uint
+	}{
+		{"inline", 63},
+		{"out_of_line", 256},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			chunk := newTypeTestChunk(b, TYPE_BIGNUM)
+			n := new(big.Int).Lsh(big.NewInt(1), tc.bits-1)
+			values := []*big.Int{n, new(big.Int).Neg(n)}
+			size := GetDataChunkCapacity()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				row := i % size
+				if row == 0 {
+					chunk.reset(true)
+				}
+				if err := SetChunkValue(chunk, 0, row, values[i%2]); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

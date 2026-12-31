@@ -612,3 +612,20 @@ func TestRowsNextBubblesGetterErrors(t *testing.T) {
 	require.ErrorIs(t, err, errAPI)
 	require.ErrorContains(t, err, unsupportedTypeErrMsg)
 }
+
+func TestSetChunkValueBigNum(t *testing.T) {
+	chunk := newTypeTestChunk(t, TYPE_BIGNUM)
+	// The three-byte header leaves nine bytes for an inline magnitude.
+	for _, bits := range []uint{0, 1, 8, 9, 72, 73, 256, 4097} {
+		n := new(big.Int).Lsh(big.NewInt(1), bits)
+		n.Sub(n, big.NewInt(1))
+		for _, v := range []*big.Int{n, new(big.Int).Neg(n)} {
+			want := new(big.Int).Set(v)
+			require.NoError(t, SetChunkValue(chunk, 0, 0, v))
+			require.Zero(t, v.Cmp(want))
+			got, err := chunk.GetValue(0, 0)
+			require.NoError(t, err)
+			require.Zero(t, got.(*big.Int).Cmp(want))
+		}
+	}
+}
