@@ -2,6 +2,7 @@ package duckdb
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"math/big"
 	"strconv"
@@ -955,61 +956,48 @@ func (udf *chunkPushdownTableUDF) Cardinality() *CardinalityInfo {
 }
 
 func TestTableUDF(t *testing.T) {
-	for _, udf := range rowTableUDFs {
-		t.Run(udf.name, func(t *testing.T) {
-			singleTableUDF(t, udf)
-		})
-	}
-
-	for _, udf := range parallelTableUDFs {
-		t.Run(udf.name, func(t *testing.T) {
-			singleTableUDF(t, udf)
-		})
-	}
-
-	for _, udf := range chunkTableUDFs {
-		t.Run(udf.name, func(t *testing.T) {
-			singleTableUDF(t, udf)
-		})
-	}
-
-	for _, udf := range parallelChunkTableUDFs {
-		t.Run(udf.name, func(t *testing.T) {
-			singleTableUDF(t, udf)
-		})
-	}
-}
-
-func singleTableUDF[T TableFunction](t *testing.T, fun tableUDFTest[T]) {
-	db := openDbWrapper(t, `?access_mode=READ_WRITE`)
+	// Share startup, but keep multiple native workers available for parallel sources.
+	db := openDbWrapper(t, `?threads=4`)
 	defer closeDbWrapper(t, db)
-
 	conn := openConnWrapper(t, db, context.Background())
 	defer closeConnWrapper(t, conn)
-
-	err := RegisterTableUDF(conn, fun.name, fun.udf.GetFunction())
+	_, err := db.Exec(`SET TimeZone = 'UTC'`)
 	require.NoError(t, err)
 
-	res, err := db.QueryContext(context.Background(), fmt.Sprintf(fun.query, fun.name))
-	require.NoError(t, err)
-	defer closeRowsWrapper(t, res)
+	checkTableUDFs(t, db, conn, rowTableUDFs)
+	checkTableUDFs(t, db, conn, parallelTableUDFs)
+	checkTableUDFs(t, db, conn, chunkTableUDFs)
+	checkTableUDFs(t, db, conn, parallelChunkTableUDFs)
+}
 
-	values := fun.udf.GetTypes()
-	args := make([]any, len(values))
-	for i := range values {
-		args[i] = &values[i]
-	}
+func checkTableUDFs[T TableFunction](t *testing.T, db *sql.DB, conn *sql.Conn, tests []tableUDFTest[T]) {
+	t.Helper()
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, RegisterTableUDF(conn, tc.name, tc.udf.GetFunction()))
+			// The registration connection stays checked out, so the pool must use another.
+			rows, err := db.Query(fmt.Sprintf(tc.query, tc.name))
+			require.NoError(t, err)
+			defer closeRowsWrapper(t, rows)
 
-	count := 0
-	for r := 0; res.Next(); r++ {
-		require.NoError(t, res.Scan(args...))
-		for i, value := range values {
-			expected := fun.udf.GetValue(r, i)
-			require.Equal(t, expected, value, "incorrect value")
-		}
-		count++
+			values := make([]any, len(tc.udf.GetTypes()))
+			dest := make([]any, len(values))
+			for col := range dest {
+				dest[col] = &values[col]
+			}
+			count := 0
+			for rows.Next() {
+				require.NoError(t, rows.Scan(dest...))
+				for col, value := range values {
+					require.Equal(t, tc.udf.GetValue(count, col), value, "row %d, column %d", count, col)
+				}
+				count++
+			}
+			require.NoError(t, rows.Err())
+			require.NoError(t, rows.Close())
+			require.Equal(t, tc.resultCount, count)
+		})
 	}
-	require.Equal(t, count, fun.resultCount, "result count did not match the expected count")
 }
 
 func TestErrTableUDF(t *testing.T) {

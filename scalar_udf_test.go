@@ -373,36 +373,28 @@ func TestConstantScalarUDF(t *testing.T) {
 }
 
 func TestAllTypesScalarUDF(t *testing.T) {
-	typeInfos := getTypeInfos(t, false)
-	for _, info := range typeInfos {
-		func() {
+	db := openDbWrapper(t, `?threads=1`)
+	defer closeDbWrapper(t, db)
+	ctx := context.Background()
+	conn := openConnWrapper(t, db, ctx)
+	defer closeConnWrapper(t, conn)
+	_, err := db.ExecContext(ctx, `SET TimeZone = 'UTC'; CREATE TYPE greeting AS ENUM ('hello', 'world')`)
+	require.NoError(t, err)
+
+	for i, info := range getTypeInfos(t, false) {
+		t.Run(fmt.Sprintf("%s/%d", typeToStringMap[info.InternalType()], i), func(t *testing.T) {
 			currentInfo = info.TypeInfo
+			name := "typed_identity_" + strconv.Itoa(i)
+			require.NoError(t, RegisterScalarUDF(conn, name, &typesSUDF{}))
 
-			db := openDbWrapper(t, ``)
-			defer closeDbWrapper(t, db)
-
-			_, err := db.Exec(`SET TimeZone = 'UTC'`)
-			require.NoError(t, err)
-
-			conn := openConnWrapper(t, db, context.Background())
-			defer closeConnWrapper(t, conn)
-
-			_, err = conn.ExecContext(context.Background(), `CREATE TYPE greeting AS ENUM ('hello', 'world')`)
-			require.NoError(t, err)
-
-			var udf *typesSUDF
-			err = RegisterScalarUDF(conn, "my_identity", udf)
-			require.NoError(t, err)
-
-			var res any
-			row := db.QueryRow(fmt.Sprintf(`SELECT my_identity(%s) AS res`, info.input))
-			require.NoError(t, row.Scan(&res))
-			if info.InternalType() != TYPE_UUID {
-				require.Equal(t, info.output, fmt.Sprint(res), `output does not match expected output, input: %s`, info.input)
+			var value any
+			require.NoError(t, db.QueryRowContext(ctx, `SELECT `+name+`(`+info.input+`)`).Scan(&value))
+			if info.InternalType() == TYPE_UUID {
+				require.NotEmpty(t, value)
 			} else {
-				require.NotEmpty(t, res, "uuid empty")
+				require.Equal(t, info.output, fmt.Sprint(value))
 			}
-		}()
+		})
 	}
 }
 
