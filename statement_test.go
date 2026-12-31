@@ -19,6 +19,39 @@ import (
 	"github.com/duckdb/duckdb-go/v2/mapping"
 )
 
+func TestBindExplicitOrdinals(t *testing.T) {
+	ctx := context.Background()
+	db := openDbWrapper(t, "")
+	defer closeDbWrapper(t, db)
+	conn := openConnWrapper(t, db, ctx)
+	defer closeConnWrapper(t, conn)
+
+	err := conn.Raw(func(c any) error {
+		stmt, err := c.(*Conn).PrepareContext(ctx, "SELECT ?, ?")
+		require.NoError(t, err)
+		defer func() { require.NoError(t, stmt.Close()) }()
+		for _, tc := range []struct {
+			args []driver.NamedValue
+			want []driver.Value
+		}{
+			{[]driver.NamedValue{{Ordinal: 2, Value: 5}, {Ordinal: 1, Value: 9}}, []driver.Value{int64(9), int64(5)}},
+			// A later ordinal wins, even if it matches its own position.
+			{[]driver.NamedValue{{Ordinal: 2, Value: 5}, {Ordinal: 2, Value: 9}}, []driver.Value{int64(5), int64(9)}},
+		} {
+			s := stmt.(*Stmt)
+			require.NoError(t, s.Bind(tc.args))
+			rows, err := s.QueryBound(ctx)
+			require.NoError(t, err)
+			got := make([]driver.Value, 2)
+			require.NoError(t, rows.Next(got))
+			require.NoError(t, rows.Close())
+			require.Equal(t, tc.want, got)
+		}
+		return nil
+	})
+	require.NoError(t, err)
+}
+
 func TestNamedArgUnknownName(t *testing.T) {
 	db := openDbWrapper(t, ``)
 	defer closeDbWrapper(t, db)
@@ -2449,4 +2482,36 @@ func TestReboundNestedParameterAfterEmptySlice(t *testing.T) {
 			require.Equal(t, c.wantThen, bind(c.then))
 		})
 	}
+}
+
+func BenchmarkBindPositional(b *testing.B) {
+	ctx := context.Background()
+	db := openDbWrapper(b, "")
+	defer closeDbWrapper(b, db)
+	conn := openConnWrapper(b, db, ctx)
+	defer closeConnWrapper(b, conn)
+
+	err := conn.Raw(func(c any) error {
+		for _, n := range []int{1, 8, 64, 256} {
+			b.Run(fmt.Sprintf("params=%d", n), func(b *testing.B) {
+				query := "SELECT ?" + strings.Repeat(", ?", n-1)
+				stmt, err := c.(*Conn).PrepareContext(ctx, query)
+				require.NoError(b, err)
+				defer func() { require.NoError(b, stmt.Close()) }()
+				args := make([]driver.NamedValue, n)
+				for i := range args {
+					args[i] = driver.NamedValue{Ordinal: i + 1, Value: int64(i)}
+				}
+				s := stmt.(*Stmt)
+				b.ReportAllocs()
+				for b.Loop() {
+					if err := s.Bind(args); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+		return nil
+	})
+	require.NoError(b, err)
 }

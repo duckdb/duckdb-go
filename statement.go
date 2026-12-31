@@ -616,14 +616,22 @@ func (s *Stmt) bind(args []driver.NamedValue) error {
 		return fmt.Errorf("incorrect argument count for command: have %d want %d", len(args), s.NumInput())
 	}
 
-	byOrdinal := make(map[int]driver.NamedValue, len(args))
-	byName := make(map[string]driver.NamedValue, len(args))
-	for _, v := range args {
-		if v.Name == "" && v.Ordinal != 0 {
-			byOrdinal[v.Ordinal] = v
-		}
+	// database/sql normally supplies unnamed arguments in ordinal order.
+	// Their positions already give us the lookup, even with unused arguments.
+	var byOrdinal map[int]driver.NamedValue
+	var byName map[string]driver.NamedValue
+	for i, v := range args {
 		if v.Name != "" {
+			if byName == nil {
+				byName = make(map[string]driver.NamedValue, len(args))
+			}
 			byName[v.Name] = v
+		} else if v.Ordinal != 0 && (v.Ordinal != i+1 || byOrdinal != nil) {
+			// After an out-of-order ordinal, keep later overrides too.
+			if byOrdinal == nil {
+				byOrdinal = make(map[int]driver.NamedValue, len(args))
+			}
+			byOrdinal[v.Ordinal] = v
 		}
 	}
 
@@ -633,8 +641,6 @@ func (s *Stmt) bind(args []driver.NamedValue) error {
 
 	// relaxed length check allow for unused parameters.
 	for i := range s.NumInput() {
-		name := mapping.ParameterName(*s.preparedStmt, mapping.IdxT(i+1))
-
 		// Only unnamed arguments may fall back on index position or ordinal.
 		arg := args[i]
 		found := arg.Name == ""
@@ -645,13 +651,15 @@ func (s *Stmt) bind(args []driver.NamedValue) error {
 			found = true
 		}
 
-		// override with name if set
-		if v, ok := byName[name]; ok {
-			arg = v
-			found = true
-		}
-		if !found {
-			return fmt.Errorf("%w: no argument for parameter %q", errCouldNotBind, name)
+		// Looking up a parameter name crosses the C boundary. Only named
+		// arguments can override the positional match.
+		if byName != nil {
+			name := mapping.ParameterName(*s.preparedStmt, mapping.IdxT(i+1))
+			if v, ok := byName[name]; ok {
+				arg = v
+			} else if !found {
+				return fmt.Errorf("%w: no argument for parameter %q", errCouldNotBind, name)
+			}
 		}
 
 		state, err := s.bindValue(arg, i)
