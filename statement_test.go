@@ -71,6 +71,28 @@ func TestBindArgumentMatching(t *testing.T) {
 	}
 }
 
+func TestRebindUntypedParameter(t *testing.T) {
+	db := openDbWrapper(t, "")
+	defer closeDbWrapper(t, db)
+	stmt, err := db.Prepare("SELECT ?")
+	require.NoError(t, err)
+	defer closePreparedWrapper(t, stmt)
+
+	for _, tc := range []struct {
+		arg, want any
+	}{
+		{[]int{1}, []any{int64(1)}},
+		{[]int{2}, []any{int64(2)}},
+		{[]string{"a"}, []any{"a"}},
+		{nil, nil},
+		{[]int64{3}, []any{int64(3)}},
+	} {
+		var got any
+		require.NoError(t, stmt.QueryRow(tc.arg).Scan(&got), "binding %v", tc.arg)
+		require.Equal(t, tc.want, got)
+	}
+}
+
 func TestFailedRebindInvalidatesBoundStatement(t *testing.T) {
 	ctx := context.Background()
 	db := openDbWrapper(t, ``)
