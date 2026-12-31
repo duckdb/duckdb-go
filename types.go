@@ -761,7 +761,13 @@ func (s Composite[T]) Get() T {
 }
 
 func (s *Composite[T]) Scan(v any) error {
-	return mapstructure.Decode(v, &s.t)
+	// Decode into a fresh value so a reused scanner cannot merge rows.
+	var next T
+	if err := mapstructure.Decode(v, &next); err != nil {
+		return err
+	}
+	s.t = next
+	return nil
 }
 
 const max_decimal_width = 38
