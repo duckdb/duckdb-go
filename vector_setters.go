@@ -496,6 +496,22 @@ func setMap[S any](vec *vector, rowIdx mapping.IdxT, val S) error {
 }
 
 func setArray[S any](vec *vector, rowIdx mapping.IdxT, val S) error {
+	// An embedding already in the child's physical type needs no per-element
+	// conversion. Leave other types and length errors to the general path.
+	child := &vec.childVectors[0]
+	switch values := any(val).(type) {
+	case []float32:
+		if child.Type == TYPE_FLOAT && len(values) == int(vec.arrayLength) {
+			setFloatArray(child, rowIdx*vec.arrayLength, values)
+			return nil
+		}
+	case []float64:
+		if child.Type == TYPE_DOUBLE && len(values) == int(vec.arrayLength) {
+			setFloatArray(child, rowIdx*vec.arrayLength, values)
+			return nil
+		}
+	}
+
 	array, err := extractSlice(val)
 	if err != nil {
 		return err
@@ -504,6 +520,12 @@ func setArray[S any](vec *vector, rowIdx mapping.IdxT, val S) error {
 		return invalidInputError(fmt.Sprintf("array of length %d", len(array)), fmt.Sprintf("array of length %d", vec.arrayLength))
 	}
 	return setSliceChildren(vec, array, rowIdx*vec.arrayLength)
+}
+
+func setFloatArray[T float32 | float64](child *vector, offset mapping.IdxT, values []T) {
+	for i, value := range values {
+		setPrimitive(child, offset+mapping.IdxT(i), value)
+	}
 }
 
 func setSliceChildren(vec *vector, s []any, offset mapping.IdxT) error {

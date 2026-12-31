@@ -152,6 +152,34 @@ func TestSetChunkValueArray(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestSetChunkFloatArray(t *testing.T) {
+	info, err := NewArrayInfo(mustTypeInfo(t, TYPE_FLOAT), 3)
+	require.NoError(t, err)
+	chunk := newTestChunk(t, info.logicalType())
+
+	// A different element type still goes through numeric conversion.
+	require.NoError(t, chunk.SetValue(0, 0, []float64{1, 2, 3}))
+	values := []float32{-1.5, 0, 4}
+	require.NoError(t, SetChunkValue(chunk, 0, 1, values))
+	values[0] = 7
+	require.Error(t, chunk.SetValue(0, 1, values[:2]))
+	got, err := chunk.GetValue(0, 1)
+	require.NoError(t, err)
+	require.Equal(t, []any{float32(-1.5), float32(0), float32(4)}, got)
+
+	got, err = chunk.GetValue(0, 0)
+	require.NoError(t, err)
+	require.Equal(t, []any{float32(1), float32(2), float32(3)}, got)
+
+	info, err = NewArrayInfo(mustTypeInfo(t, TYPE_DOUBLE), 2)
+	require.NoError(t, err)
+	doubles := newTestChunk(t, info.logicalType())
+	require.NoError(t, doubles.SetValue(0, 2, []float64{1.0000000001, -2}))
+	got, err = doubles.GetValue(0, 2)
+	require.NoError(t, err)
+	require.Equal(t, []any{1.0000000001, -2.0}, got)
+}
+
 func TestSetChunkValueJSON(t *testing.T) {
 	chunk := newTestChunk(t, newJSONLogicalType())
 

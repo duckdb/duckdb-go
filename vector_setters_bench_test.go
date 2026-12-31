@@ -80,3 +80,28 @@ func BenchmarkSetChunkValueDispatchTypes(b *testing.B) {
 		})
 	})
 }
+
+func BenchmarkSetChunkFloatArray(b *testing.B) {
+	const dimensions = 768
+	child, err := NewTypeInfo(TYPE_FLOAT)
+	if err != nil {
+		b.Fatal(err)
+	}
+	info, err := NewArrayInfo(child, dimensions)
+	if err != nil {
+		b.Fatal(err)
+	}
+	chunk := newTestChunk(b, info.logicalType())
+	values := make([]float32, dimensions)
+	for i := range values {
+		values[i] = float32(i) / dimensions
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		if err := SetChunkValue(chunk, 0, i%32, values); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
