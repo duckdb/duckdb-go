@@ -44,6 +44,28 @@ func TestSingleStatementBindsCSVOnce(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(2), count)
 	assert.Equal(t, 1, binds)
+
+	for _, comment := range []string{
+		"-- line\n",
+		"/* block */ ",
+		"/* outer /* nested */ */ ",
+		"-- first\n  /* second */\n-- third\n",
+	} {
+		t.Run(comment, func(t *testing.T) {
+			binds = 0
+			require.NoError(t, db.QueryRow(comment+"SELECT sum(n) FROM input;").Scan(&sum))
+			require.Equal(t, 30, sum)
+			assert.Equal(t, 1, binds)
+
+			binds = 0
+			res, err := db.Exec(comment + "CREATE OR REPLACE TABLE imported AS SELECT * FROM input")
+			require.NoError(t, err)
+			count, err := res.RowsAffected()
+			require.NoError(t, err)
+			require.Equal(t, int64(2), count)
+			assert.Equal(t, 1, binds)
+		})
+	}
 }
 
 func BenchmarkSingleStatement(b *testing.B) {
@@ -70,11 +92,24 @@ func TestDirectQueryFallback(t *testing.T) {
 	db := openDbWrapper(t, ``)
 	defer closeDbWrapper(t, db)
 
-	for _, query := range []string{"-- SELECT 1", "/* empty */", " ; "} {
+	for _, query := range []string{
+		"", " ; ", "-- SELECT 1", "-- SELECT 1;", "/* empty */", "/* outer /* nested */ */", "-- one\n/* two */;",
+		"-- one; two", "/* $name */", "-- really?",
+	} {
 		_, err := db.Exec(query)
-		require.ErrorIs(t, err, errEmptyQuery)
+		require.ErrorIs(t, err, errEmptyQuery, query)
+		rows, err := db.Query(query)
+		if rows != nil {
+			closeRowsWrapper(t, rows)
+		}
+		require.ErrorIs(t, err, errEmptyQuery, query)
 	}
-	for _, query := range []string{"SELECT ?", "SELECT $name;"} {
+	// Malformed SQL keeps the parser error, also after a comment.
+	for _, query := range []string{"-- comment\nabc", "/* comment */ abc;"} {
+		_, err := db.Exec(query)
+		require.ErrorContains(t, err, `syntax error at or near "abc"`)
+	}
+	for _, query := range []string{"SELECT ?", "SELECT $name;", "-- comment\nSELECT ?"} {
 		_, err := db.Exec(query)
 		require.ErrorContains(t, err, "incorrect argument count")
 	}
