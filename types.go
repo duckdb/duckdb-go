@@ -812,10 +812,9 @@ func (d Decimal) forColumn(width, scale uint8) (Decimal, error) {
 
 func (d Decimal) Float64() float64 {
 	scale := big.NewInt(int64(d.Scale))
-	factor := new(big.Float).SetInt(new(big.Int).Exp(big.NewInt(10), scale, nil))
-	value := new(big.Float).SetInt(d.Value)
-	value.Quo(value, factor)
-	f, _ := value.Float64()
+	factor := new(big.Int).Exp(big.NewInt(10), scale, nil)
+	// Keep the quotient exact until the final rounding to float64.
+	f, _ := new(big.Rat).SetFrac(d.Value, factor).Float64()
 	return f
 }
 
