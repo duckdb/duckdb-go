@@ -10,6 +10,7 @@ import (
 	"log"
 	"math/big"
 	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
@@ -17,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/duckdb/duckdb-go/v2/mapping"
@@ -901,39 +901,41 @@ func TestQueryTimeout(t *testing.T) {
 }
 
 func TestInstanceCache(t *testing.T) {
-	// Both opens must use the same configuration to share the cached instance, so the
-	// extension directory workaround is applied once instead of per open.
-	dsn := addExtensionDirWorkaround(t, `instance_cache.db`)
-	openDb := func() (*sql.DB, error) {
-		db, err := sql.Open(`duckdb`, dsn)
-		if err != nil {
-			return nil, err
-		}
-		if err = db.Ping(); err != nil {
-			return nil, errors.Join(err, db.Close())
-		}
-		return db, nil
-	}
+	path := filepath.Join(t.TempDir(), "cached.duckdb")
+	// Both pools must use exactly the same configuration, including on Windows.
+	dsn := addExtensionDirWorkaround(t, path+"?threads=1")
+	first, err := sql.Open("duckdb", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { closeDbWrapper(t, first) })
+	require.NoError(t, first.Ping())
 
-	// We loop a few times to try and trigger different concurrent behavior.
-	for range 20 {
-		wg := &sync.WaitGroup{}
-		wg.Add(1)
-		db, err := openDb()
-		require.NoError(t, err)
-		go func() {
-			defer wg.Done()
-			// require must not be called outside the test goroutine.
-			db1, err := openDb()
-			if !assert.NoError(t, err) {
-				return
-			}
-			assert.NoError(t, db1.Close())
-		}()
-		closeDbWrapper(t, db)
-		wg.Wait()
-		require.NoError(t, os.Remove("instance_cache.db"))
-	}
+	// Hold both calls at the native boundary, then let cache acquisition race
+	// release of the last existing reference. Both calls still execute in DuckDB.
+	g := newGate(t)
+	acquire := mapping.GetOrCreateFromCache
+	patchVar(t, &mapping.GetOrCreateFromCache, func(cache mapping.InstanceCache, path string, out *mapping.Database, config mapping.Config, errMsg *string) mapping.State {
+		g.pass()
+		return acquire(cache, path, out, config, errMsg)
+	})
+	closeDB := mapping.Close
+	patchVar(t, &mapping.Close, func(db *mapping.Database) {
+		g.pass()
+		closeDB(db)
+	})
+
+	group := g.workers(t)
+	group.Go(first.Close)
+	group.Go(func() error {
+		second, err := sql.Open("duckdb", dsn)
+		if err != nil {
+			return err
+		}
+		return errors.Join(second.Ping(), second.Close())
+	})
+	g.await(t, 2)
+	g.open()
+	require.NoError(t, group.Wait())
+	require.NoError(t, os.Remove(path))
 }
 
 func TestInstanceCacheWithInMemoryDB(t *testing.T) {

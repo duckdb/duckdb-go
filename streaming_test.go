@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -84,7 +84,7 @@ var streamPaths = []streamPath{
 	{name: "QueryContext", run: func(t *testing.T, c *sql.Conn, ctx context.Context, query string, limit int, beforeClose func()) ([]any, error, error) {
 		rows, err := c.QueryContext(ctx, query)
 		require.NoError(t, err)
-		return readSQLRows(t, rows, limit, beforeClose)
+		return readSQLRows(t, c, rows, limit, beforeClose)
 	}},
 	{name: "prepared QueryContext", run: func(t *testing.T, c *sql.Conn, ctx context.Context, query string, limit int, beforeClose func()) ([]any, error, error) {
 		stmt, err := c.PrepareContext(context.Background(), query)
@@ -92,7 +92,7 @@ var streamPaths = []streamPath{
 		defer closePreparedWrapper(t, stmt)
 		rows, err := stmt.QueryContext(ctx)
 		require.NoError(t, err)
-		return readSQLRows(t, rows, limit, beforeClose)
+		return readSQLRows(t, c, rows, limit, beforeClose)
 	}},
 	{name: "QueryBound", run: func(t *testing.T, c *sql.Conn, ctx context.Context, query string, limit int, beforeClose func()) ([]any, error, error) {
 		var vals []any
@@ -105,6 +105,7 @@ var streamPaths = []streamPath{
 			require.NoError(t, stmt.Bind(nil))
 			rows, err := stmt.QueryBound(ctx)
 			require.NoError(t, err)
+			requireStream(t, driverConn.(*Conn))
 			dst := make([]driver.Value, len(rows.Columns()))
 			for limit < 0 || len(vals) < limit {
 				if err = rows.Next(dst); err != nil {
@@ -125,7 +126,11 @@ var streamPaths = []streamPath{
 	}},
 }
 
-func readSQLRows(t *testing.T, rows *sql.Rows, limit int, beforeClose func()) ([]any, error, error) {
+func readSQLRows(t *testing.T, c *sql.Conn, rows *sql.Rows, limit int, beforeClose func()) ([]any, error, error) {
+	require.NoError(t, c.Raw(func(driverConn any) error {
+		requireStream(t, driverConn.(*Conn))
+		return nil
+	}))
 	var vals []any
 	for (limit < 0 || len(vals) < limit) && rows.Next() {
 		var v any
@@ -149,7 +154,9 @@ func readSQLRows(t *testing.T, rows *sql.Rows, limit int, beforeClose func()) ([
 type streamingCtxKey struct{}
 
 // ctxValueUDF returns the streamingCtxKey value of the context it runs with.
-type ctxValueUDF struct{}
+type ctxValueUDF struct {
+	calls atomic.Int64
+}
 
 func (*ctxValueUDF) Config() ScalarFuncConfig {
 	in, _ := NewTypeInfo(TYPE_BIGINT)
@@ -157,8 +164,9 @@ func (*ctxValueUDF) Config() ScalarFuncConfig {
 	return ScalarFuncConfig{InputTypeInfos: []TypeInfo{in}, ResultTypeInfo: out, Volatile: true}
 }
 
-func (*ctxValueUDF) Executor() ScalarFuncExecutor {
+func (u *ctxValueUDF) Executor() ScalarFuncExecutor {
 	return ScalarFuncExecutor{RowContextExecutor: func(ctx context.Context, _ []driver.Value) (any, error) {
+		u.calls.Add(1)
 		v, _ := ctx.Value(streamingCtxKey{}).(string)
 		return v, nil
 	}}
@@ -166,22 +174,28 @@ func (*ctxValueUDF) Executor() ScalarFuncExecutor {
 
 // A streaming query runs its UDFs while it is fetched, so they must still see its context.
 func TestStreamingResultsKeepUDFContext(t *testing.T) {
+	c := openOneByteBufferConn(t)
+	udf := &ctxValueUDF{}
+	require.NoError(t, RegisterScalarUDF(c, "streaming_ctx", udf))
 	for _, path := range streamPaths {
 		t.Run(path.name, func(t *testing.T) {
-			db := openDbWrapper(t, ``)
-			defer closeDbWrapper(t, db)
-			c := openConnWrapper(t, db, context.Background())
-			defer closeConnWrapper(t, c)
-			require.NoError(t, RegisterScalarUDF(c, "ctx_value", &ctxValueUDF{}))
-
+			spy := spyOnFetch(t)
+			var before, callsDuringFetch int64
+			spy.before = func() { before = udf.calls.Load() }
+			spy.after = func() { callsDuringFetch += udf.calls.Load() - before }
 			ctx := WithStreamingResults(context.WithValue(context.Background(), streamingCtxKey{}, "query"))
-			vals, nextErr, closeErr := path.run(t, c, ctx, `SELECT ctx_value(i) FROM range(100000) t(i)`, -1, nil)
+			vals, nextErr, closeErr := path.run(t, c, ctx,
+				streamQuery("streaming_ctx(i)"), -1, nil)
 			require.NoError(t, nextErr)
 			require.NoError(t, closeErr)
-			require.Len(t, vals, 100000)
-			for _, v := range vals {
-				require.Equal(t, "query", v)
+			require.Len(t, vals, streamRowCount)
+			for row, value := range vals {
+				if value != "query" {
+					t.Fatalf("row %d got context value %q, want query", row, value)
+				}
 			}
+			require.Greater(t, spy.chunks, 1, "the native result must span multiple chunks")
+			require.Positive(t, callsDuringFetch, "UDF callbacks must execute after query setup returns")
 		})
 	}
 }
@@ -191,11 +205,7 @@ func TestStreamingResultsKeepUDFContext(t *testing.T) {
 // database/sql close the rows before the operation under test starts.
 func cancelOnFetch(t *testing.T, cancel context.CancelFunc) {
 	t.Helper()
-	fetch := mapping.FetchChunk
-	patchVar(t, &mapping.FetchChunk, func(res mapping.Result) mapping.DataChunk {
-		cancel()
-		return fetch(res)
-	})
+	spyOnFetch(t).before = cancel
 }
 
 // Cancellation must interrupt a streaming query while it is fetched, not only while it starts.
@@ -222,37 +232,37 @@ func TestStreamingResultsCancelInterruptsFetch(t *testing.T) {
 
 // Closing streaming rows must stop their interrupter, before the connection runs other statements.
 func TestStreamingResultsConnectionReuse(t *testing.T) {
-	patchVar(t, &interruptInterval, 10*time.Millisecond)
-	var interrupts atomic.Int64
-	interrupt := mapping.Interrupt
-	patchVar(t, &mapping.Interrupt, func(conn mapping.Connection) {
-		interrupts.Add(1)
-		interrupt(conn)
-	})
-
+	c := openOneByteBufferConn(t)
+	probe := newInterruptProbe(t, c)
 	for _, path := range streamPaths {
-		t.Run(path.name, func(t *testing.T) {
-			db := openDbWrapper(t, ``)
-			defer closeDbWrapper(t, db)
-			c := openConnWrapper(t, db, context.Background())
-			defer closeConnWrapper(t, c)
-
-			for _, limit := range []int{-1, 1} {
+		for _, limit := range []int{-1, 1} {
+			t.Run(fmt.Sprintf("%s/limit=%d", path.name, limit), func(t *testing.T) {
+				spy := spyOnFetch(t)
 				ctx, cancel := context.WithCancel(WithStreamingResults(context.Background()))
-				vals, nextErr, closeErr := path.run(t, c, ctx, `SELECT i FROM range(100000) t(i)`, limit, nil)
+				defer cancel()
+				vals, nextErr, closeErr := path.run(t, c, ctx,
+					streamQuery("i"), limit, nil)
 				require.NoError(t, nextErr)
 				require.NoError(t, closeErr)
-				require.NotEmpty(t, vals)
+				want := streamRowCount
+				if limit > 0 {
+					want = limit
+				}
+				require.Len(t, vals, want)
+				for row, value := range vals {
+					if value != int64(row) {
+						t.Fatalf("row %d got %T(%v), want int64(%d)", row, value, value, row)
+					}
+				}
+				require.Greater(t, spy.chunks, 1, "reading or closing must fetch beyond the first chunk")
 
-				interrupts.Store(0)
-				cancel()
-				var n int64
-				require.NoError(t, c.QueryRowContext(context.Background(), `SELECT count(*) FROM range(10000000)`).Scan(&n))
-				require.Equal(t, int64(10000000), n)
-				time.Sleep(5 * interruptInterval)
-				require.Zero(t, interrupts.Load(), "a closed streaming query must not interrupt its connection")
-			}
-		})
+				var value int64
+				probe.requireNotInterrupted(t, cancel, func() error {
+					return c.QueryRowContext(context.Background(), `SELECT probe_block()`).Scan(&value)
+				})
+				require.Equal(t, int64(42), value)
+			})
+		}
 	}
 }
 
@@ -541,19 +551,22 @@ func TestStreamingResultsNestedQueryInUDF(t *testing.T) {
 	})
 }
 
-// savedCtxUDF keeps the first context that it runs with, and returns its argument.
+// savedCtxUDF keeps the first context it sees for each query and returns its argument.
 type savedCtxUDF struct {
-	ctx atomic.Pointer[context.Context]
+	saved chan context.Context
 }
 
 func (*savedCtxUDF) Config() ScalarFuncConfig {
-	in, _ := NewTypeInfo(TYPE_BIGINT)
-	return ScalarFuncConfig{InputTypeInfos: []TypeInfo{in}, ResultTypeInfo: in, Volatile: true}
+	info, _ := NewTypeInfo(TYPE_BIGINT)
+	return ScalarFuncConfig{InputTypeInfos: []TypeInfo{info}, ResultTypeInfo: info, Volatile: true}
 }
 
 func (u *savedCtxUDF) Executor() ScalarFuncExecutor {
 	return ScalarFuncExecutor{RowContextExecutor: func(ctx context.Context, values []driver.Value) (any, error) {
-		u.ctx.CompareAndSwap(nil, &ctx)
+		select {
+		case u.saved <- ctx:
+		default:
+		}
 		return values[0], nil
 	}}
 }
@@ -562,48 +575,53 @@ func (u *savedCtxUDF) Executor() ScalarFuncExecutor {
 // context. Closing the query must not cancel it, also in a transaction, and canceling it must
 // still interrupt a later query on the same connection.
 func TestStreamingResultsSavedUDFContext(t *testing.T) {
+	c := openOneByteBufferConn(t)
+	probe := newInterruptProbe(t, c)
+	udf := &savedCtxUDF{saved: make(chan context.Context, 1)}
+	require.NoError(t, RegisterScalarUDF(c, "saved_identity", udf))
+
 	for _, inTx := range []bool{false, true} {
 		for _, path := range streamPaths {
-			name := path.name
-			if inTx {
-				name = "transaction " + name
-			}
-			t.Run(name, func(t *testing.T) {
-				db := openDbWrapper(t, ``)
-				defer closeDbWrapper(t, db)
-				c := openConnWrapper(t, db, context.Background())
-				defer closeConnWrapper(t, c)
-				udf := &savedCtxUDF{}
-				require.NoError(t, RegisterScalarUDF(c, "saved_ctx", udf))
-
+			t.Run(fmt.Sprintf("tx=%v/%s", inTx, path.name), func(t *testing.T) {
+				txCtx, cancelTx := context.WithCancel(context.Background())
+				defer cancelTx()
 				var tx *sql.Tx
 				if inTx {
-					// A cancelable transaction context, so that the query links to it.
 					var err error
-					tx, err = c.BeginTx(t.Context(), nil)
+					tx, err = c.BeginTx(txCtx, nil)
 					require.NoError(t, err)
+					defer func() { _ = tx.Rollback() }()
 				}
-
-				ctx, cancel := context.WithCancel(WithStreamingResults(context.WithValue(context.Background(), streamingCtxKey{}, "query")))
+				caller, cancel := context.WithCancel(context.WithValue(context.Background(), streamingCtxKey{}, "query"))
 				defer cancel()
-				vals, nextErr, closeErr := path.run(t, c, ctx, `SELECT saved_ctx(i) FROM range(10) t(i)`, -1, nil)
+				vals, nextErr, closeErr := path.run(t, c, WithStreamingResults(caller),
+					`SELECT saved_identity(i) FROM range(10) t(i)`, -1, nil)
 				require.NoError(t, nextErr)
 				require.NoError(t, closeErr)
 				require.Len(t, vals, 10)
+				for row, value := range vals {
+					require.Equal(t, int64(row), value)
+				}
 				if tx != nil {
 					require.NoError(t, tx.Commit())
 				}
+				cancelTx()
 
-				require.NotNil(t, udf.ctx.Load())
-				saved := *udf.ctx.Load()
+				var saved context.Context
+				select {
+				case saved = <-udf.saved:
+				default:
+					t.Fatal("the UDF did not retain its context")
+				}
+				require.NotNil(t, saved)
 				require.Equal(t, "query", saved.Value(streamingCtxKey{}))
-				require.NoError(t, saved.Err(), "closing the query must not cancel the UDF context")
+				require.NoError(t, saved.Err())
 
-				time.AfterFunc(100*time.Millisecond, cancel)
-				start := time.Now()
-				_, err := c.ExecContext(saved, endlessCountQuery)
+				err := probe.requireInterrupted(t, cancel, func() error {
+					_, err := c.ExecContext(saved, `SELECT probe_block()`) // Exec ignores the streaming flag.
+					return err
+				})
 				require.ErrorIs(t, err, context.Canceled)
-				require.Less(t, time.Since(start), 10*time.Second)
 			})
 		}
 	}
@@ -613,39 +631,53 @@ func TestStreamingResultsSavedUDFContext(t *testing.T) {
 // otherwise interrupt the freed connection once the query's context is canceled.
 // The rows then report that the rest of the query did not run.
 func TestStreamingResultsConnCloseBeforeRows(t *testing.T) {
-	patchVar(t, &interruptInterval, 10*time.Millisecond)
-
+	connector := newOneByteBufferConnector(t)
+	defer closeConnectorWrapper(t, connector)
 	for _, inTx := range []bool{false, true} {
-		for _, readOn := range []bool{false, true} {
-			t.Run(fmt.Sprintf("tx=%v/readOn=%v", inTx, readOn), func(t *testing.T) {
-				c := newConnectorWrapper(t, ``, nil)
-				defer closeConnectorWrapper(t, c)
-				conn := openDriverConnWrapper(t, c).(*Conn)
-
+		for _, readRest := range []bool{false, true} {
+			t.Run(fmt.Sprintf("tx=%v/read=%v", inTx, readRest), func(t *testing.T) {
+				conn := openDriverConnWrapper(t, connector).(*Conn)
+				closeConn := sync.OnceValue(conn.Close)
+				defer func() { require.NoError(t, closeConn()) }()
 				ctx, cancel := context.WithCancel(WithStreamingResults(context.Background()))
 				defer cancel()
 				if inTx {
 					_, err := conn.BeginTx(ctx, driver.TxOptions{})
 					require.NoError(t, err)
 				}
-				rows, err := conn.QueryContext(ctx, endlessQuery, nil)
+				// Never forward to a native handle that this test disconnects.
+				interrupted := make(chan struct{}, 1)
+				patchVar(t, &mapping.Interrupt, func(mapping.Connection) {
+					select {
+					case interrupted <- struct{}{}:
+					default:
+					}
+				})
+				spy := spyOnFetch(t)
+				result, err := conn.QueryContext(ctx, streamQuery("i"), nil)
 				require.NoError(t, err)
-				dst := make([]driver.Value, 1)
-				require.NoError(t, rows.Next(dst))
+				defer func() { _ = result.Close() }()
+				requireStream(t, conn)
+				values := make([]driver.Value, 1)
+				require.NoError(t, result.Next(values))
+				require.Equal(t, int64(0), values[0])
+				require.Greater(t, spy.firstSize, 1)
+				require.Less(t, spy.firstSize, streamRowCount, "there must be unread work beyond the fetched chunk")
 
-				require.NoError(t, conn.Close())
+				require.NoError(t, closeConn())
 				cancel()
-				time.Sleep(5 * interruptInterval)
-
-				if !readOn {
-					require.ErrorIs(t, rows.Close(), errClosedCon)
-					return
+				requireNoRecv(t, interrupted, "the old query interrupted its disconnected native connection")
+				if readRest {
+					for row := 1; row < spy.firstSize; row++ {
+						require.NoError(t, result.Next(values), "the fetched chunk remains readable")
+						require.Equal(t, int64(row), values[0])
+					}
+					require.ErrorIs(t, result.Next(values), errClosedCon, "the next fetch must fail")
+					require.NoError(t, result.Close(), "Next already reported the failure")
+				} else {
+					require.ErrorIs(t, result.Close(), errClosedCon, "unread work was abandoned")
 				}
-				// Rows of the current chunk were already fetched; the next fetch fails.
-				for err = rows.Next(dst); err == nil; err = rows.Next(dst) {
-				}
-				require.ErrorIs(t, err, errClosedCon)
-				require.NoError(t, rows.Close(), "Next already reported the failure")
+				require.Empty(t, interrupted, "no interrupt may target a disconnected connection")
 			})
 		}
 	}
@@ -655,49 +687,128 @@ func TestStreamingResultsConnCloseBeforeRows(t *testing.T) {
 // complete when the query returns, so canceling its context must not interrupt other
 // statements on the connection while its rows are open.
 func TestStreamingResultsNotStreamedResult(t *testing.T) {
-	patchVar(t, &interruptInterval, 10*time.Millisecond)
-	const slow = `SELECT sum(hash(i)) FROM range(50000000) t(i)`
-
-	for _, q := range []string{
-		`INSERT INTO t SELECT i FROM range(10) r(i) RETURNING i`,
-		`EXPLAIN SELECT 42`,
+	for _, tc := range []struct {
+		name, query string
+		checkFirst  func(*testing.T, *sql.Rows)
+	}{
+		{
+			name:  "RETURNING",
+			query: `INSERT INTO t SELECT i FROM range(10) r(i) RETURNING i`,
+			checkFirst: func(t *testing.T, rows *sql.Rows) {
+				var i int64
+				require.NoError(t, rows.Scan(&i))
+				require.Zero(t, i)
+			},
+		},
+		{
+			name:  "EXPLAIN",
+			query: `EXPLAIN SELECT 42`,
+			checkFirst: func(t *testing.T, rows *sql.Rows) {
+				var key, plan string
+				require.NoError(t, rows.Scan(&key, &plan))
+				require.NotEmpty(t, key)
+				require.Contains(t, plan, "42")
+			},
+		},
 	} {
 		for _, inTx := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/tx=%v", strings.Fields(q)[0], inTx), func(t *testing.T) {
-				db := openDbWrapper(t, ``)
-				defer closeDbWrapper(t, db)
-				c := openConnWrapper(t, db, context.Background())
-				defer closeConnWrapper(t, c)
-				_, err := c.ExecContext(context.Background(), `CREATE TABLE t (i BIGINT)`)
+			t.Run(fmt.Sprintf("%s/tx=%v", tc.name, inTx), func(t *testing.T) {
+				c := openOneByteBufferConn(t)
+				probe := newInterruptProbe(t, c)
+				_, err := c.ExecContext(context.Background(), `CREATE TABLE t(i BIGINT)`)
 				require.NoError(t, err)
+
+				queryContext, execContext := c.QueryContext, c.ExecContext
+				var tx *sql.Tx
+				if inTx {
+					tx, err = c.BeginTx(t.Context(), nil)
+					require.NoError(t, err)
+					defer func() { _ = tx.Rollback() }()
+					queryContext, execContext = tx.QueryContext, tx.ExecContext
+				}
 
 				ctx, cancel := context.WithCancel(WithStreamingResults(context.Background()))
 				defer cancel()
-				var rows *sql.Rows
-				exec := func() error { _, err := c.ExecContext(context.Background(), slow); return err }
-				if inTx {
-					tx, err := c.BeginTx(context.Background(), nil)
-					require.NoError(t, err)
-					defer func() { require.NoError(t, tx.Rollback()) }()
-					rows, err = tx.QueryContext(ctx, q)
-					require.NoError(t, err)
-					exec = func() error { _, err := tx.ExecContext(context.Background(), slow); return err }
-				} else {
-					rows, err = c.QueryContext(ctx, q)
-					require.NoError(t, err)
-				}
+				rows, err := queryContext(ctx, tc.query)
+				require.NoError(t, err)
+				defer closeRowsWrapper(t, rows)
 				require.True(t, rows.Next())
+				tc.checkFirst(t, rows)
 
-				// The statement runs while the rows are open: it holds the connection,
-				// so database/sql closes the rows only after it.
-				errCh := make(chan error, 1)
-				go func() { errCh <- exec() }()
-				time.Sleep(20 * time.Millisecond)
-				cancel()
-				require.NoError(t, <-errCh)
+				// Do not exhaust or close the materialized rows before reuse.
+				probe.requireNotInterrupted(t, cancel, func() error {
+					_, err := execContext(context.Background(), `SELECT probe_block()`)
+					return err
+				})
 				require.NoError(t, rows.Close())
+				if tx != nil {
+					require.NoError(t, tx.Rollback())
+				}
 			})
 		}
+	}
+}
+
+type streamEndCase struct {
+	conn  *Conn
+	query string
+	fails bool
+	// reuse cancels the query's context while another statement runs on conn,
+	// and requires that the statement is not interrupted.
+	reuse func()
+}
+
+// requireEnded checks how reading n rows ended. At the end of the result, driver
+// rows report io.EOF and Arrow readers report no error, which the caller passes as eof.
+func (tc streamEndCase) requireEnded(t *testing.T, n int64, terminal, eof error) {
+	t.Helper()
+	if tc.fails {
+		require.ErrorContains(t, terminal, "boom")
+		require.Positive(t, n)
+		require.Less(t, n, int64(streamRowCount))
+	} else {
+		require.ErrorIs(t, terminal, eof)
+		require.Equal(t, int64(10), n)
+	}
+}
+
+func testStreamEnd(t *testing.T, read func(*testing.T, context.Context, streamEndCase)) {
+	t.Helper()
+	c := openOneByteBufferConn(t)
+	probe := newInterruptProbe(t, c)
+	for _, tc := range []struct {
+		name        string
+		inTx, fails bool
+	}{
+		{name: "EOF"},
+		{name: "EOF in transaction", inTx: true},
+		// A failed statement aborts its transaction, so no other statement can run in it.
+		{name: "fetch failure", fails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, c.Raw(func(driverConn any) error {
+				conn := driverConn.(*Conn)
+				if tc.inTx {
+					tx, err := conn.BeginTx(t.Context(), driver.TxOptions{})
+					require.NoError(t, err)
+					defer func() { require.NoError(t, tx.Rollback()) }()
+				}
+				query := `SELECT i FROM range(10) t(i)`
+				if tc.fails {
+					query = streamQuery(atStreamMiddle("error('boom')", "i"))
+				}
+				ctx, cancel := context.WithCancel(WithStreamingResults(context.Background()))
+				defer cancel()
+				reuse := func() {
+					probe.requireNotInterrupted(t, cancel, func() error {
+						_, err := conn.ExecContext(context.Background(), `SELECT probe_block()`, nil)
+						return err
+					})
+				}
+				read(t, ctx, streamEndCase{conn: conn, query: query, fails: tc.fails, reuse: reuse})
+				return nil
+			}))
+		})
 	}
 }
 
@@ -706,65 +817,23 @@ func TestStreamingResultsNotStreamedResult(t *testing.T) {
 // statements before the rows are closed, and canceling the query's context must not
 // interrupt them. database/sql closes the rows at that point anyway.
 func TestStreamingResultsEndBeforeClose(t *testing.T) {
-	patchVar(t, &interruptInterval, 10*time.Millisecond)
-	const slow = `SELECT sum(hash(i)) FROM range(50000000) t(i)`
-
-	for _, tc := range []struct {
-		name, query, err string
-	}{
-		{name: "eof", query: `SELECT i FROM range(10000) t(i)`},
-		{name: "fetch error", query: failPartWayQuery, err: "boom"},
-	} {
-		for _, inTx := range []bool{false, true} {
-			if inTx && tc.err != "" {
-				// A failed statement aborts its transaction, so no other statement can run in it.
-				continue
-			}
-			t.Run(fmt.Sprintf("%s/tx=%v", tc.name, inTx), func(t *testing.T) {
-				c := newConnectorWrapper(t, ``, nil)
-				defer closeConnectorWrapper(t, c)
-				conn := openDriverConnWrapper(t, c).(*Conn)
-				defer func() { require.NoError(t, conn.Close()) }()
-
-				if inTx {
-					tx, err := conn.BeginTx(context.Background(), driver.TxOptions{})
-					require.NoError(t, err)
-					defer func() { require.NoError(t, tx.Rollback()) }()
-				}
-
-				ctx, cancel := context.WithCancel(WithStreamingResults(context.Background()))
-				defer cancel()
-				rows, err := conn.QueryContext(ctx, tc.query, nil)
-				require.NoError(t, err)
-				dst := make([]driver.Value, len(rows.Columns()))
-				for err == nil {
-					err = rows.Next(dst)
-				}
-				if tc.err == "" {
-					require.ErrorIs(t, err, io.EOF)
-				} else {
-					require.ErrorContains(t, err, tc.err)
-				}
-
-				errCh := make(chan error, 1)
-				go func() {
-					_, err := conn.ExecContext(context.Background(), slow, nil)
-					errCh <- err
-				}()
-				time.Sleep(20 * time.Millisecond)
-				cancel()
-				require.NoError(t, <-errCh)
-
-				// The rows still report how the result ended, and closing them reports no failure:
-				// the failure was already returned by Next.
-				err = rows.Next(dst)
-				if tc.err == "" {
-					require.ErrorIs(t, err, io.EOF)
-				} else {
-					require.ErrorContains(t, err, tc.err)
-				}
-				require.NoError(t, rows.Close())
-			})
+	testStreamEnd(t, func(t *testing.T, ctx context.Context, tc streamEndCase) {
+		rows, err := tc.conn.QueryContext(ctx, tc.query, nil)
+		require.NoError(t, err, "failure must surface during fetching, not query setup")
+		defer func() { require.NoError(t, rows.Close()) }()
+		requireStream(t, tc.conn)
+		dst := make([]driver.Value, 1)
+		var n int64
+		for err = rows.Next(dst); err == nil; err = rows.Next(dst) {
+			require.Equal(t, n, dst[0])
+			n++
 		}
-	}
+		tc.requireEnded(t, n, err, io.EOF)
+		// Driver rows bypass database/sql's automatic Close at EOF.
+		tc.reuse()
+		nextErr := rows.Next(dst)
+		require.EqualError(t, nextErr, err.Error())
+		require.NotErrorIs(t, nextErr, context.Canceled)
+		require.NoError(t, rows.Close(), "Next already reported any fetch error")
+	})
 }

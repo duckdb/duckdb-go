@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
-	"errors"
 	"testing"
 	"time"
 
@@ -120,51 +119,68 @@ func countTableRows(t *testing.T, db *sql.DB) int64 {
 // Canceling the transaction context must interrupt a streaming query that runs under a
 // separate query context, both while it is fetched and while Close runs the rest of it.
 func TestStreamingResultsTxCancelInterrupts(t *testing.T) {
-	t.Run("in-flight Next", func(t *testing.T) {
-		db := openDbWrapper(t, ``)
-		defer closeDbWrapper(t, db)
+	// The aggregate reaches the UDF before producing a row. The plain query
+	// reaches it while Close drains the rows left after the first Next.
+	blocked := streamQuery(atStreamMiddle("probe_block()", "i"))
+	for _, tc := range []struct {
+		name, query string
+		readFirst   bool
+	}{
+		{name: "Next", query: `SELECT sum(v) FROM (` + blocked + `) q(v)`},
+		{name: "Close", query: blocked, readFirst: true},
+	} {
+		check := func(t *testing.T, p *interruptProbe, cancel context.CancelFunc, next func() (any, error), closeRows func() error) {
+			t.Helper()
+			if tc.readFirst {
+				first, err := next()
+				require.NoError(t, err)
+				require.Equal(t, int64(0), first)
+				require.ErrorIs(t, p.requireInterrupted(t, cancel, closeRows), context.Canceled)
+			} else {
+				var value any
+				err := p.requireInterrupted(t, cancel, func() error {
+					var err error
+					value, err = next()
+					return err
+				})
+				require.Nil(t, value)
+				require.ErrorIs(t, err, context.Canceled)
+				require.NoError(t, closeRows())
+			}
+		}
 
-		txCtx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		tx, err := db.BeginTx(txCtx, nil)
-		require.NoError(t, err)
-		rows, err := tx.QueryContext(WithStreamingResults(context.Background()), endlessCountQuery)
-		require.NoError(t, err)
+		t.Run("database/sql/"+tc.name, func(t *testing.T) {
+			db := openOneByteBufferDB(t)
+			db.SetMaxOpenConns(1)
+			c := openConnWrapper(t, db, context.Background())
+			defer func() { _ = c.Close() }()
+			p := newInterruptProbe(t, c)
+			require.NoError(t, c.Close())
 
-		time.AfterFunc(100*time.Millisecond, cancel)
-		start := time.Now()
-		require.False(t, rows.Next())
-		require.ErrorIs(t, rows.Err(), context.Canceled)
-		require.Less(t, time.Since(start), 10*time.Second)
-		requireRolledBack(t, db, tx)
-	})
+			txCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			tx, err := db.BeginTx(txCtx, nil)
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback() }()
+			queryCtx := WithStreamingResults(context.Background())
+			rows, err := tx.QueryContext(queryCtx, tc.query)
+			require.NoError(t, err)
+			defer closeRowsWrapper(t, rows)
+			check(t, p, cancel, func() (any, error) {
+				if !rows.Next() {
+					return nil, rows.Err()
+				}
+				var value int64
+				err := rows.Scan(&value)
+				return value, err
+			}, rows.Close)
+			require.NoError(t, queryCtx.Err(), "only the transaction context was canceled")
+			requireRolledBack(t, db, tx)
+		})
 
-	t.Run("close-time drain", func(t *testing.T) {
-		db := openDbWrapper(t, ``)
-		defer closeDbWrapper(t, db)
-
-		txCtx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		tx, err := db.BeginTx(txCtx, nil)
-		require.NoError(t, err)
-		rows, err := tx.QueryContext(WithStreamingResults(context.Background()), endlessQuery)
-		require.NoError(t, err)
-		require.True(t, rows.Next())
-
-		cancelOnFetch(t, cancel)
-		start := time.Now()
-		require.ErrorIs(t, rows.Close(), context.Canceled)
-		require.Less(t, time.Since(start), 10*time.Second)
-		requireRolledBack(t, db, tx)
-	})
-
-	t.Run("driver", func(t *testing.T) {
-		db := openDbWrapper(t, ``)
-		defer closeDbWrapper(t, db)
-		c := openConnWrapper(t, db, context.Background())
-		defer closeConnWrapper(t, c)
-
-		for _, query := range []string{endlessCountQuery, endlessQuery} {
+		t.Run("driver/"+tc.name, func(t *testing.T) {
+			c := openOneByteBufferConn(t)
+			p := newInterruptProbe(t, c)
 			require.NoError(t, c.Raw(func(driverConn any) error {
 				conn := driverConn.(*Conn)
 				txCtx, cancel := context.WithCancel(context.Background())
@@ -172,31 +188,24 @@ func TestStreamingResultsTxCancelInterrupts(t *testing.T) {
 				tx, err := conn.BeginTx(txCtx, driver.TxOptions{})
 				require.NoError(t, err)
 				defer func() { require.NoError(t, tx.Rollback()) }()
-
-				s, err := conn.PrepareContext(context.Background(), query)
+				stmt, err := conn.PrepareContext(context.Background(), tc.query)
 				require.NoError(t, err)
-				stmt := s.(*Stmt)
 				defer func() { require.NoError(t, stmt.Close()) }()
-				rows, err := stmt.QueryContext(WithStreamingResults(context.Background()), nil)
+				queryCtx := WithStreamingResults(context.Background())
+				rows, err := stmt.(*Stmt).QueryContext(queryCtx, nil)
 				require.NoError(t, err)
-
-				time.AfterFunc(100*time.Millisecond, cancel)
-				start := time.Now()
-				dst := make([]driver.Value, 1)
-				var closeErr error
-				if err = rows.Next(dst); err == nil {
-					// endlessQuery: the first row arrives, and Close runs the rest.
-					closeErr = rows.Close()
-				} else {
-					closeErr = rows.Close()
-					require.ErrorIs(t, err, context.Canceled)
-				}
-				require.ErrorIs(t, errors.Join(err, closeErr), context.Canceled)
-				require.Less(t, time.Since(start), 10*time.Second)
+				defer func() { _ = rows.Close() }()
+				requireStream(t, conn)
+				check(t, p, cancel, func() (any, error) {
+					values := make([]driver.Value, 1)
+					err := rows.Next(values)
+					return values[0], err
+				}, rows.Close)
+				require.NoError(t, queryCtx.Err(), "only the transaction context was canceled")
 				return nil
 			}))
-		}
-	})
+		})
+	}
 }
 
 // requireRolledBack waits until database/sql has rolled back tx after its context was
@@ -206,51 +215,63 @@ func requireRolledBack(t *testing.T, db *sql.DB, tx *sql.Tx) {
 	t.Helper()
 	require.LessOrEqual(t, db.Stats().OpenConnections, 1, "tx must hold the only connection")
 	db.SetMaxOpenConns(1)
-	require.NoError(t, db.QueryRow(`SELECT 1`).Scan(new(int)))
+	ctx, cancel := context.WithTimeout(context.Background(), syncTimeout)
+	defer cancel()
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT 1`).Scan(new(int)))
 	require.ErrorIs(t, tx.Commit(), sql.ErrTxDone)
 }
 
 // Canceling while Close runs the rest of a streaming query abandons its writes,
 // so QueryRow.Scan and Commit must report the cancellation, not succeed.
 func TestStreamingResultsCancelDuringDrainIsReported(t *testing.T) {
-	const nextvalQuery = `SELECT nextval('s') FROM range(1000000000000) t(i)`
-
+	query := streamQuery("nextval('s') + " + atStreamMiddle("probe_block()", "0"))
 	t.Run("autocommit", func(t *testing.T) {
-		db := openDbWrapper(t, ``)
-		defer closeDbWrapper(t, db)
-		createTable(t, db, `CREATE SEQUENCE s`)
-
+		c := openOneByteBufferConn(t)
+		p := newInterruptProbe(t, c)
+		_, err := c.ExecContext(context.Background(), `CREATE SEQUENCE s`)
+		require.NoError(t, err)
+		// QueryRow hides its first Next. Observe a successful native fetch so the
+		// blocking callback cannot accidentally test cancellation of that first fetch.
 		ctx, cancel := context.WithCancel(WithStreamingResults(context.Background()))
 		defer cancel()
-		time.AfterFunc(200*time.Millisecond, cancel)
-		var v int64
-		require.ErrorIs(t, db.QueryRowContext(ctx, nextvalQuery).Scan(&v), context.Canceled)
+		spy := spyOnFetch(t)
+		var first int64
+		err = p.requireInterrupted(t, func() {
+			require.Positive(t, spy.chunks, "Row.Scan must fetch its first row before cancellation during Close")
+			cancel()
+		}, func() error {
+			return c.QueryRowContext(ctx, query).Scan(&first)
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, int64(1), first)
 	})
 
 	t.Run("transaction", func(t *testing.T) {
-		db := openDbWrapper(t, ``)
-		defer closeDbWrapper(t, db)
-		createTable(t, db, `CREATE TABLE t(i BIGINT)`)
-		createTable(t, db, `CREATE SEQUENCE s`)
-
-		tx, err := db.Begin()
+		c := openOneByteBufferConn(t)
+		p := newInterruptProbe(t, c)
+		_, err := c.ExecContext(context.Background(), `CREATE TABLE t(i BIGINT); CREATE SEQUENCE s`)
 		require.NoError(t, err)
+		tx, err := c.BeginTx(context.Background(), nil)
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback() }()
 		_, err = tx.Exec(`INSERT INTO t VALUES (1)`)
 		require.NoError(t, err)
-
 		ctx, cancel := context.WithCancel(WithStreamingResults(context.Background()))
 		defer cancel()
-		rows, err := tx.QueryContext(ctx, nextvalQuery)
+		rows, err := tx.QueryContext(ctx, query)
 		require.NoError(t, err)
 		defer closeRowsWrapper(t, rows)
 		require.True(t, rows.Next())
-		cancelOnFetch(t, cancel)
-		require.ErrorIs(t, rows.Close(), context.Canceled)
-
+		var first int64
+		require.NoError(t, rows.Scan(&first))
+		require.Equal(t, int64(1), first)
+		require.ErrorIs(t, p.requireInterrupted(t, cancel, rows.Close), context.Canceled)
 		err = tx.Commit()
 		require.ErrorIs(t, err, errCommit)
 		require.ErrorIs(t, err, context.Canceled)
-		require.Zero(t, countTableRows(t, db))
+		var count int64
+		require.NoError(t, c.QueryRowContext(context.Background(), `SELECT count(*) FROM t`).Scan(&count))
+		require.Zero(t, count)
 	})
 }
 

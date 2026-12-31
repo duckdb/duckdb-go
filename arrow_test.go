@@ -511,64 +511,31 @@ func TestArrowStreamingReaderOpenAtTxEnd(t *testing.T) {
 // fails, and its connection can run other statements before the reader is released.
 // Canceling the reader's context must then not interrupt them.
 func TestArrowStreamingEndsBeforeRelease(t *testing.T) {
-	patchVar(t, &interruptInterval, 10*time.Millisecond)
-	const slow = `SELECT sum(hash(i)) FROM range(50000000) t(i)`
-
-	for _, tc := range []struct {
-		name, query, err string
-	}{
-		{name: "eof", query: `SELECT i FROM range(10000) t(i)`},
-		{name: "fetch error", query: failPartWayQuery, err: "boom"},
-	} {
-		for _, inTx := range []bool{false, true} {
-			if inTx && tc.err != "" {
-				// A failed statement aborts its transaction, so no other statement can run in it.
-				continue
+	testStreamEnd(t, func(t *testing.T, ctx context.Context, tc streamEndCase) {
+		ar, err := NewArrowFromConn(tc.conn)
+		require.NoError(t, err)
+		rdr, err := ar.QueryContext(ctx, tc.query)
+		require.NoError(t, err, "failure must surface during fetching, not query setup")
+		defer rdr.Release()
+		requireStream(t, tc.conn)
+		var n int64
+		for rdr.Next() {
+			values := rdr.RecordBatch().Column(0).(*array.Int64)
+			for i := range values.Len() {
+				require.Equal(t, n, values.Value(i))
+				n++
 			}
-			t.Run(fmt.Sprintf("%s/tx=%v", tc.name, inTx), func(t *testing.T) {
-				c := newConnectorWrapper(t, ``, nil)
-				defer closeConnectorWrapper(t, c)
-				innerConn := openDriverConnWrapper(t, c)
-				defer closeDriverConnWrapper(t, &innerConn)
-
-				if inTx {
-					tx, err := innerConn.(driver.ConnBeginTx).BeginTx(context.Background(), driver.TxOptions{})
-					require.NoError(t, err)
-					defer func() { require.NoError(t, tx.Rollback()) }()
-				}
-
-				ar, err := NewArrowFromConn(innerConn)
-				require.NoError(t, err)
-				ctx, cancel := context.WithCancel(WithStreamingResults(context.Background()))
-				defer cancel()
-				rdr, err := ar.QueryContext(ctx, tc.query)
-				require.NoError(t, err)
-				defer rdr.Release()
-				for rdr.Next() {
-				}
-				if tc.err == "" {
-					require.NoError(t, rdr.Err())
-				} else {
-					require.ErrorContains(t, rdr.Err(), tc.err)
-				}
-
-				errCh := make(chan error, 1)
-				go func() {
-					_, err := innerConn.(driver.ExecerContext).ExecContext(context.Background(), slow, nil)
-					errCh <- err
-				}()
-				time.Sleep(20 * time.Millisecond)
-				cancel()
-				require.NoError(t, <-errCh)
-
-				// Releasing the reader reports how the result ended, not the later cancellation.
-				rdr.Release()
-				if tc.err == "" {
-					require.NoError(t, rdr.Err())
-				} else {
-					require.ErrorContains(t, rdr.Err(), tc.err)
-				}
-			})
 		}
-	}
+		terminal := rdr.Err()
+		tc.requireEnded(t, n, terminal, nil)
+		// Keep the reader unreleased until the new statement has run.
+		tc.reuse()
+		rdr.Release()
+		if terminal == nil {
+			require.NoError(t, rdr.Err())
+		} else {
+			require.EqualError(t, rdr.Err(), terminal.Error())
+			require.NotErrorIs(t, rdr.Err(), context.Canceled)
+		}
+	})
 }

@@ -5,11 +5,11 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
-	"sync"
 	"testing"
-	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/duckdb/duckdb-go/v2/mapping"
 )
@@ -27,122 +27,133 @@ func TestConnector_Close(t *testing.T) {
 	require.ErrorIs(t, err, errClosedConnector)
 }
 
+// sql.DB calls Connector.Connect without holding its lock, so Close can run
+// while new pool connections are being opened. Patches global hooks, so run serially.
 func TestConnectorConcurrentConnectAndClose(t *testing.T) {
-	// sql.DB calls Connector.Connect without holding its lock, so Close can run
-	// while new pool connections are being opened.
-	for i := range 100 {
-		db := sql.OpenDB(newConnectorWrapper(t, ``, nil))
+	const workers = 8
+	db := sql.OpenDB(newConnectorWrapper(t, `?threads=1`, nil))
+	t.Cleanup(func() { closeDbWrapper(t, db) })
+	db.SetMaxOpenConns(workers)
+	db.SetMaxIdleConns(0)
+	ctx, cancel := context.WithTimeout(context.Background(), syncTimeout)
+	defer cancel()
 
-		var wg sync.WaitGroup
-		errs := make(chan error, 8)
-		stop := make(chan struct{})
-		for range cap(errs) {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for {
-					select {
-					case <-stop:
-						return
-					default:
-					}
-					// Grab a fresh connection to force calls to Connector.Connect.
-					conn, err := db.Conn(context.Background())
-					if err != nil {
-						// A Connect racing DB.Close sees the closed connector. Later
-						// calls see the closed sql.DB.
-						if !errors.Is(err, errClosedConnector) && err.Error() != errDBClosedMsg {
-							errs <- err
-							return
-						}
-						continue
-					}
-					_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-					_ = conn.Close()
+	g := newGate(t)
+	finished := make(chan struct{}, workers)
+	connect := mapping.Connect
+	patchVar(t, &mapping.Connect, func(db mapping.Database, out *mapping.Connection) mapping.State {
+		g.pass()
+		state := connect(db, out)
+		finished <- struct{}{}
+		return state
+	})
+
+	// Even if Close races ahead, never free a database still in use by Connect.
+	closing := make(chan struct{})
+	closeDB := mapping.Close
+	patchVar(t, &mapping.Close, func(db *mapping.Database) {
+		close(closing)
+		assert.Len(t, finished, workers, "Close reached DuckDB before all connects returned")
+		for range workers {
+			<-finished
+		}
+		closeDB(db)
+	})
+
+	group := g.workers(t)
+	type result struct{ discard, close error }
+	acquired := make(chan result, workers)
+	for range workers {
+		group.Go(func() error {
+			conn, err := db.Conn(ctx)
+			if err != nil {
+				if errors.Is(err, errClosedConnector) || err.Error() == errDBClosedMsg {
+					return nil
 				}
-			}()
-		}
-
-		time.Sleep(time.Duration(i%10) * 100 * time.Microsecond)
-		closeErr := db.Close()
-		close(stop)
-		wg.Wait()
-		close(errs)
-		require.NoError(t, closeErr)
-		for err := range errs {
-			require.NoError(t, err)
-		}
-
-		// Calls that start after DB.Close never reach the connector.
-		_, err := db.Conn(context.Background())
-		require.EqualError(t, err, errDBClosedMsg)
+				return err
+			}
+			discard := conn.Raw(func(any) error { return driver.ErrBadConn })
+			acquired <- result{discard, conn.Close()}
+			return nil
+		})
 	}
+	g.await(t, workers)
+	group.Go(db.Close)
+
+	// All pool slots are occupied. This request can only fail with errDBClosed
+	// once DB.Close has shut the pool while the native connects are in flight.
+	_, err := db.Conn(ctx)
+	require.EqualError(t, err, errDBClosedMsg)
+	requireNoRecv(t, closing, "Close reached DuckDB during Connect")
+	g.open()
+	require.NoError(t, group.Wait())
+	requireRecv(t, closing, "Close never reached DuckDB")
+
+	close(acquired)
+	require.NotEmpty(t, acquired)
+	for r := range acquired {
+		require.ErrorIs(t, r.discard, driver.ErrBadConn)
+		// Raw has already discarded and closed the bad connection.
+		require.ErrorIs(t, r.close, sql.ErrConnDone)
+	}
+	_, err = db.Conn(context.Background())
+	require.EqualError(t, err, errDBClosedMsg)
 }
 
 // This test patches package-level mapping hooks and must not run in parallel.
 func TestConnectorCloseWaitsForConnect(t *testing.T) {
 	c := newConnectorWrapper(t, ``, nil)
+	t.Cleanup(func() { closeConnectorWrapper(t, c) })
 
-	// Hold Connect inside the native call. The stub never touches the database,
-	// so a broken Close cannot turn this test into a use-after-free.
-	entered := make(chan struct{})
-	release := make(chan struct{})
+	// The stub never touches the database, so a broken Close cannot cause a use-after-free.
+	g := newGate(t)
 	patchVar(t, &mapping.Connect, func(mapping.Database, *mapping.Connection) mapping.State {
-		close(entered)
-		<-release
+		g.pass()
 		return mapping.StateError
 	})
 
-	connErr := make(chan error, 1)
-	go func() {
+	group := g.workers(t)
+	group.Go(func() error {
 		_, err := c.Connect(context.Background())
-		connErr <- err
-	}()
-	<-entered
-
-	closed, waitClose := closeWithin(c, 100*time.Millisecond)
-	close(release)
-	err := <-connErr
-	closeErr := waitClose()
-	require.False(t, closed, "Close returned while Connect was using the database")
-	require.NoError(t, closeErr)
-	require.ErrorIs(t, err, errConnect)
+		assert.ErrorIs(t, err, errConnect)
+		return nil
+	})
+	g.await(t, 1)
+	closed := closeConnectorAsync(t, group, c)
+	requireNoRecv(t, closed, "Close returned while Connect was using the database")
+	g.open()
+	require.NoError(t, group.Wait())
 }
 
 func TestConnectorCloseDuringConnInit(t *testing.T) {
-	entered := make(chan struct{})
-	release := make(chan struct{})
+	g := newGate(t)
 	c := newConnectorWrapper(t, ``, func(driver.ExecerContext) error {
-		close(entered)
-		<-release
+		g.pass()
 		return nil
 	})
+	t.Cleanup(func() { closeConnectorWrapper(t, c) })
 
-	type result struct {
-		conn driver.Conn
-		err  error
-	}
-	res := make(chan result, 1)
-	go func() {
-		conn, err := c.Connect(context.Background())
-		res <- result{conn, err}
-	}()
-	<-entered
+	var conn driver.Conn
+	t.Cleanup(func() {
+		if conn != nil {
+			closeDriverConnWrapper(t, &conn)
+		}
+	})
+	group := g.workers(t)
+	group.Go(func() error {
+		var err error
+		conn, err = c.Connect(context.Background())
+		return err
+	})
+	g.await(t, 1)
 
 	// Close must not wait for the initializer, which runs user code.
-	closed, waitClose := closeWithin(c, 10*time.Second)
-	close(release)
-	got := <-res
-	if got.conn != nil {
-		defer closeDriverConnWrapper(t, &got.conn)
-	}
-	closeErr := waitClose()
-	require.True(t, closed, "Close blocked on the connection initializer")
-	require.NoError(t, closeErr)
-	require.NoError(t, got.err)
+	requireRecv(t, closeConnectorAsync(t, group, c), "Close blocked on the connection initializer")
+	g.open()
+	require.NoError(t, group.Wait())
 
 	// The connection outlives the closed connector.
-	queryer := got.conn.(driver.QueryerContext)
+	queryer := conn.(driver.QueryerContext)
 	rows, err := queryer.QueryContext(context.Background(), `SELECT 42`, nil)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, rows.Close()) }()
@@ -151,15 +162,16 @@ func TestConnectorCloseDuringConnInit(t *testing.T) {
 	require.Equal(t, int32(42), values[0])
 }
 
-// closeWithin starts c.Close and reports whether it returned within d. Call the
-// returned wait function before asserting, so that Close never outlives the test.
-func closeWithin(c *Connector, d time.Duration) (bool, func() error) {
-	done := make(chan error, 1)
-	go func() { done <- c.Close() }()
-	select {
-	case err := <-done:
-		return true, func() error { return err }
-	case <-time.After(d):
-		return false, func() error { return <-done }
-	}
+func closeConnectorAsync(t *testing.T, group *errgroup.Group, c *Connector) <-chan struct{} {
+	t.Helper()
+	started := make(chan struct{})
+	closed := make(chan struct{})
+	group.Go(func() error {
+		defer close(closed)
+		close(started)
+		return c.Close()
+	})
+	// Start the observation window only once the Close worker is running.
+	requireRecv(t, started, "Close worker did not start")
+	return closed
 }
