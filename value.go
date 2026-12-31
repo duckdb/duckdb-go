@@ -465,14 +465,27 @@ func inferSliceLogicalTypeAndValue[T any](val T, array bool, length int) (mappin
 	values := make([]mapping.Value, 0, length)
 	defer func() { destroyValueSlice(values) }()
 
-	logicalTypes := make([]mapping.LogicalType, 0, length)
+	var logicalTypes []mapping.LogicalType
 	defer func() { destroyLogicalTypes(logicalTypes) }()
 
 	var elemLogicalType mapping.LogicalType
+	elemType := TYPE_INVALID
 	expectedIndex := -1
 	expectedTypeStr := ""
 
 	for i, v := range slice {
+		// Matching primitives need a value, but not another native logical
+		// type. Nested types still need the full child and length comparison.
+		t, normalized := inferPrimitiveType(v)
+		if t == TYPE_SQLNULL || (t == elemType && isPrimitiveType(t)) {
+			value, err := createPrimitiveValue(t, normalized)
+			if err != nil {
+				return mapping.LogicalType{}, mapping.Value{}, err
+			}
+			values = append(values, value)
+			continue
+		}
+
 		et, vv, errInfer := inferLogicalTypeAndValue(v)
 		if errInfer != nil {
 			return mapping.LogicalType{}, mapping.Value{}, errInfer
@@ -483,6 +496,7 @@ func inferSliceLogicalTypeAndValue[T any](val T, array bool, length int) (mappin
 		if et.Ptr != nil && mapping.GetTypeId(et) != TYPE_SQLNULL {
 			if elemLogicalType.Ptr == nil {
 				elemLogicalType = et
+				elemType = mapping.GetTypeId(et)
 				expectedIndex = i
 				expectedTypeStr = logicalTypeString(et)
 				continue

@@ -2104,6 +2104,43 @@ func TestBindInferredListNullElements(t *testing.T) {
 	})
 }
 
+func TestInferredSlicePrimitiveConversions(t *testing.T) {
+	db := openDbWrapper(t, ``)
+	defer closeDbWrapper(t, db)
+
+	var ints, texts Composite[[]any]
+	require.NoError(t, db.QueryRow(`SELECT ?, ?`,
+		[]any{nil, int64(1), int(2), nil, int64(3)},
+		[3]any{"first", []byte("second"), nil},
+	).Scan(&ints, &texts))
+	require.Equal(t, []any{nil, int64(1), int64(2), nil, int64(3)}, ints.Get())
+	require.Equal(t, []any{"first", "second", nil}, texts.Get())
+
+	err := db.QueryRow(`SELECT ?`, []any{nil, int64(1), int(2), "three"}).Scan(&ints)
+	require.ErrorContains(t, err, "cannot bind BIGINT (index 1) and VARCHAR (index 3)")
+}
+
+func BenchmarkInferIntegerList(b *testing.B) {
+	for _, size := range []int{8, 1024} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			ids := make([]int64, size)
+			for i := range ids {
+				ids[i] = int64(i)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				lt, value, err := inferLogicalTypeAndValue(ids)
+				if err != nil {
+					b.Fatal(err)
+				}
+				mapping.DestroyValue(&value)
+				mapping.DestroyLogicalType(&lt)
+			}
+		})
+	}
+}
+
 func TestBindStructNullFields(t *testing.T) {
 	db := openDbWrapper(t, ``)
 	defer closeDbWrapper(t, db)
