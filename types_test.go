@@ -447,6 +447,8 @@ func TestDecimal(t *testing.T) {
 			want  float64
 		}{
 			{input: "1.23::DECIMAL(3, 2)", want: 1.23},
+			{input: "0.002877::DECIMAL(6, 6)", want: 0.002877},
+			{input: "-0.002877::DECIMAL(6, 6)", want: -0.002877},
 			{input: "-1.23::DECIMAL(3, 2)", want: -1.23},
 			{input: "123.45::DECIMAL(5, 2)", want: 123.45},
 			{input: "-123.45::DECIMAL(5, 2)", want: -123.45},
