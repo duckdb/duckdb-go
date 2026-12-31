@@ -98,19 +98,14 @@ func (conn *Conn) CheckNamedValue(nv *driver.NamedValue) error {
 
 // Preparing a file scan can bind it twice, e.g. sniffing a CSV both at prepare
 // and at execution. Only bypass preparation for an unambiguous single statement.
-// Require an initial letter to leave empty or comment-only input to extractStmts.
-// A possible separator or parameter, even inside a literal, also falls back to
-// the prepared path. DuckDB always receives the original SQL.
+// A possible separator or parameter, even inside a literal or a comment, falls
+// back to the prepared path. DuckDB always receives the original SQL.
 func canQueryDirect(query string, args []driver.NamedValue) bool {
 	if len(args) != 0 {
 		return false
 	}
 	q := strings.TrimSuffix(strings.TrimSpace(query), ";")
-	if q == "" {
-		return false
-	}
-	first := q[0]
-	return (first >= 'A' && first <= 'Z' || first >= 'a' && first <= 'z') && !strings.ContainsAny(q, ";?$")
+	return q != "" && !strings.ContainsAny(q, ";?$")
 }
 
 // queryDirect returns a materialized result owned by the caller.
@@ -127,6 +122,11 @@ func (conn *Conn) queryDirect(ctx context.Context, query string) (*mapping.Resul
 				return errors.Join(ctx.Err(), dbErr)
 			}
 			return dbErr
+		}
+		// DuckDB succeeds without a statement if the query contains only comments.
+		if mapping.ResultStatementType(res) == mapping.StatementTypeInvalid {
+			mapping.DestroyResult(&res)
+			return errEmptyQuery
 		}
 		return nil
 	})
