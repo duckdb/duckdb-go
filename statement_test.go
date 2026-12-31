@@ -39,7 +39,7 @@ func TestBindExplicitOrdinals(t *testing.T) {
 			{[]driver.NamedValue{{Ordinal: 2, Value: 5}, {Ordinal: 2, Value: 9}}, []driver.Value{int64(5), int64(9)}},
 		} {
 			s := stmt.(*Stmt)
-			require.NoError(t, s.Bind(tc.args))
+			require.NoError(t, s.BindWithCtx(ctx, tc.args))
 			rows, err := s.QueryBound(ctx)
 			require.NoError(t, err)
 			got := make([]driver.Value, 2)
@@ -2505,7 +2505,7 @@ func BenchmarkBindPositional(b *testing.B) {
 				s := stmt.(*Stmt)
 				b.ReportAllocs()
 				for b.Loop() {
-					if err := s.Bind(args); err != nil {
+					if err := s.BindWithCtx(ctx, args); err != nil {
 						b.Fatal(err)
 					}
 				}
